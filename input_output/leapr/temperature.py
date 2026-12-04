@@ -6,6 +6,9 @@ import math
 import warnings
 from typing import TYPE_CHECKING
 
+import numpy as np
+
+from common.validation import require_finite_positive
 from input_output.leapr.exceptions import LeaprFormatError
 
 if TYPE_CHECKING:
@@ -175,6 +178,132 @@ def select_leapr_temperature_block(
     return _require_tabulated_temperature(source, requested, cards)
 
 
+def _same_solid_block(first: dict, second: dict) -> bool:
+    """Compare the physical contents of two source blocks.
+
+    Parameters
+    ----------
+    first, second : dict
+        LEAPR source blocks, including any nested vibrational data.
+
+    Returns
+    -------
+    bool
+        Whether all parameters other than temperature labels match exactly.
+    """
+    keys = first.keys() - {"temp"}
+    if keys != second.keys() - {"temp"}:
+        return False
+    for key in keys:
+        a, b = first[key], second[key]
+        if isinstance(a, dict) or isinstance(b, dict):
+            if not (isinstance(a, dict) and isinstance(b, dict)
+                    and _same_solid_block(a, b)):
+                return False
+        elif not np.array_equal(a, b):
+            return False
+    return True
+
+
+def _solid_reference_candidates(leapr_file, cards, reference_temperature_k):
+    """Yield the positive source blocks eligible for fixed-reference selection.
+
+    Parameters
+    ----------
+    leapr_file : LeaprFile
+        Parsed LEAPR template.
+    cards : list of float
+        Validated signed temperature cards in input order.
+    reference_temperature_k : float or None
+        Requested tabulated card label in kelvin, or None to compare sources.
+
+    Yields
+    ------
+    dict
+        A positive source block, possibly selected through a reuse card.
+    """
+    if reference_temperature_k is None:
+        yield from (block for block, value in zip(leapr_file.temp_blocks, cards) if value > 0.0)
+        return
+
+    requested = _validate_requested_temperature(
+        reference_temperature_k, "reference_temperature_k must be finite and positive.",
+    )
+    for block, value in zip(leapr_file.temp_blocks, cards):
+        if value > 0.0:
+            source = block
+        if math.isclose(abs(value), requested, abs_tol=1e-5, rel_tol=0.0):
+            yield source
+
+
+def select_solid_leapr_reference(
+    leapr_file: LeaprFile, reference_temperature_k: float | None = None,
+) -> tuple[dict, float]:
+    """Select a fixed vibrational reference independently of calculation T.
+
+    Parameters
+    ----------
+    leapr_file : LeaprFile
+        Parsed solid LEAPR template.
+    reference_temperature_k : float or None, optional
+        Absolute source or reuse card label in kelvin. Required when positive
+        source blocks have different physical parameters.
+
+    Returns
+    -------
+    tuple of (dict, float)
+        Selected source block and its original positive temperature label.
+
+    Raises
+    ------
+    ValueError
+        If the reference is ambiguous or has a translational contribution.
+    """
+    cards = _validated_template_temperatures(leapr_file)
+    candidates = _solid_reference_candidates(leapr_file, cards, reference_temperature_k)
+    block = next(candidates, None)
+    if block is None:
+        raise ValueError(f"reference_temperature_k={reference_temperature_k} K is not tabulated in LEAPR.")
+    if any(other is not block and not _same_solid_block(block, other) for other in candidates):
+        if reference_temperature_k is None:
+            raise ValueError(
+                "Solid LEAPR template has distinct source blocks; "
+                "specify reference_temperature_k explicitly."
+            )
+        raise ValueError(f"reference_temperature_k={reference_temperature_k} K matches distinct LEAPR sources.")
+    if float(block["twt"]) != 0.0 or float(block["c"]) != 0.0:
+        raise ValueError("Fixed solid LEAPR reference requires zero translational contribution.")
+    return block, float(block["temp"])
+
+
+def resolve_solid_leapr_export(
+    leapr_file: LeaprFile, temperature: float | None = None, *,
+    reference_temperature_k: float | None = None,
+) -> tuple[dict, float]:
+    """Return the fixed solid source block and a finite positive calculation T.
+
+    Parameters
+    ----------
+    leapr_file : LeaprFile
+        Parsed LEAPR template.
+    temperature : float or None, optional
+        Requested calculation temperature in kelvin. The default is the
+        selected positive source card label.
+    reference_temperature_k : float or None, optional
+        Absolute tabulated card label identifying the source.
+
+    Returns
+    -------
+    tuple of (dict, float)
+        Selected source block and independent calculation temperature in kelvin.
+    """
+    block, source_temperature = select_solid_leapr_reference(leapr_file, reference_temperature_k)
+    requested = source_temperature if temperature is None else _validate_requested_temperature(
+        temperature, "Requested LEAPR temperature must be finite and positive.",
+    )
+    return block, requested
+
+
 def _find_leapr_temperature_block(
     leapr_file: LeaprFile, cards: list[float], requested: float, tolerance_k: float,
 ) -> tuple[dict, float] | None:
@@ -265,8 +394,7 @@ def _validate_requested_temperature(temperature: float, error_message: str) -> f
         requested = float(temperature)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(error_message) from exc
-    if not math.isfinite(requested) or requested <= 0.0:
-        raise ValueError(error_message)
+    require_finite_positive(requested, message=error_message)
     return requested
 
 

@@ -356,3 +356,15 @@ def test_ncrystal_liquid_requires_explicit_reaction_identifier(tmp_path) -> None
     ))
     with pytest.raises(ApplicationConfigError, match='explicit'):
         load_ace_config(path)
+
+
+@pytest.mark.parametrize("text,expected", [("3", 3), ("0", None), ("true", None)])
+def test_optional_dispatch_window(tmp_path, text, expected):
+    """Read an optional positive dispatch limit from the application TOML."""
+    path = _clone(tmp_path, replacements=(("[execution]", f"[execution]\nmax_in_flight = {text}"),))
+    if expected is None:
+        with pytest.raises(ApplicationConfigError, match="max_in_flight"):
+            load_ace_config(path)
+    else:
+        config = load_ace_config(path)
+        assert config.section("execution")["max_in_flight"] == expected

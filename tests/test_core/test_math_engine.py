@@ -156,3 +156,53 @@ def test_spatial_batch_zero_shift_is_exact_identity():
         np.testing.assert_allclose(batch[:, : x_grid.size], density_matrix, rtol=0.0, atol=0.0)
         # Require exact array identity here; numerical closeness would be insufficient.
         np.testing.assert_array_equal(lengths, np.full(2, x_grid.size))
+
+
+def test_crossfade_reuses_cover_and_skips_masks_for_batch(monkeypatch):
+    """Reuse the source layout while honoring each row's shifts and valleys."""
+    from core.math_engine import segment_translation
+
+    energy, density = _spectrum()
+    # The requested order differs from the energy order. One gap is fixed,
+    # and the last domain extends beyond the source grid.
+    boundaries = [(0.088, 0.125), (0.0, 0.055), (0.055, 0.075)]
+    shifts = np.array([[0.0, 0.0, 0.0], [1.4, -0.5, -0.5], [-0.8, 1.2, 0.0]])
+    densities = np.stack([density, density * (1.0 + energy), density[::-1]])
+
+    scalar = [
+        apply_segment_translation(energy, row, boundaries, row_shifts, freeze_origin=False)
+        for row, row_shifts in zip(densities, shifts)
+    ]
+    segments, masks, diagnostics = segment_translation.build_translation_plan(
+        energy, densities[1], boundaries, shifts[1],
+    )
+    assert [(s.start, s.end, s.shift_eV) for s in segments] == [
+        (0.0, 0.075, -0.0005), (0.075, 0.088, 0.0), (0.088, 0.12, 0.0014),
+    ]
+    assert masks.shape == (len(segments), energy.size)
+    assert len(diagnostics.effective_boundaries) == len(segments) - 1
+
+    prepare = segment_translation._prepare_covering_segments
+    calls = []
+
+    def record_cover(*args, **kwargs):
+        """Count creations of the shared domain layout."""
+        calls.append(None)
+        return prepare(*args, **kwargs)
+
+    def unexpected_masks(*args, **kwargs):
+        """Fail if the batch evaluator requests unused diagnostics."""
+        raise AssertionError("Batch reconstruction does not need trusted masks.")
+
+    monkeypatch.setattr(segment_translation, "_prepare_covering_segments", record_cover)
+    monkeypatch.setattr(segment_translation, "_trusted_segment_masks", unexpected_masks)
+    grid, batch, lengths = apply_segment_translation_batch(
+        energy, densities, boundaries, shifts, freeze_origin=False,
+    )
+    assert len(calls) == 1
+    for row, (expected_grid, expected_density) in enumerate(scalar):
+        length = lengths[row]
+        assert length == expected_grid.size
+        np.testing.assert_array_equal(grid[:length], expected_grid)
+        np.testing.assert_allclose(batch[row, :length], expected_density, rtol=1e-8, atol=1e-10)
+        assert np.all(batch[row, length:] == 0.0)

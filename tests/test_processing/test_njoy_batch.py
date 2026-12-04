@@ -182,12 +182,12 @@ def test_njoy_generate_ensemble_tapes_sequential_reference_and_template(
     assert [Path(p).read_text() for p in result.values()] == [
         "deck:module:reference", "deck:module:stochastic_0", "deck:module:stochastic_1"
     ]
-    assert read_template.call_count == 4  # One preflight plus one independent load per worker.
+    assert read_template.call_count == 1  # Preflight and serial jobs share one parsed template.
     assert serializer.call_count == builder.call_count == execute.call_count == 3
     assert validator.call_count == 3
-    # No template is reused across jobs, even for sequential execution.
+    # Serial jobs read one shared template and serialize separate outputs.
     templates = [call.kwargs["leapr_file"] for call in serializer.call_args_list]
-    assert len({id(template) for template in templates}) == 3
+    assert len({id(template) for template in templates}) == 1
 
 
 def test_njoy_generate_ensemble_tapes_parallel(tmp_path, njoy_template_mocks):
@@ -358,3 +358,19 @@ def test_njoy_temperature_five_kelvin_outside_is_allowed(tmp_path, njoy_template
     assert len(caught) == 1
     assert list(outputs) == ["sample_000"]
     assert serializer.call_args.kwargs["temperature"] == 405.0
+
+
+def test_template_cache_not_reused_after_edit(tmp_path, monkeypatch):
+    """Reuse an unchanged file and reparse after an in-place edit."""
+    from processing.orchestrators import njoy_batch
+
+    path = tmp_path / "template.leapr"
+    path.write_text("first template")
+    read = MagicMock(side_effect=lambda filename: Path(filename).read_text())
+    monkeypatch.setattr(njoy_batch.LeaprFile, "from_file", read)
+    assert njoy_batch._load_template(path) == "first template"
+    assert njoy_batch._load_template(str(path)) == "first template"
+    assert read.call_count == 1
+    path.write_text("replacement template")
+    assert njoy_batch._load_template(path) == "replacement template"
+    assert read.call_count == 2

@@ -67,14 +67,15 @@ material by executing NCrystal. It is intentionally cheaper than a real run.
 | `[material]` | Material inputs, atom label/elastic mode (NCrystal), shared temperature |
 | `[output]` | Run folder containing `endf/`, `ace/`, and provenance |
 | `[ensemble]` | Sample count, reference inclusion, RNG seed, sampling batch size |
-| `[execution]` | Worker request and NJOY executable |
+| `[execution]` | Worker request, optional `max_in_flight` scheduling window, and NJOY executable |
 | `[sampling]` | `TaraConfig`, sampler algorithm and normalization controls |
 | `[ace]` | NJOY THERMR/ACER controls and optional XSDIR files |
 
 Every source and output path in the TOML file is interpreted **relative to that
 TOML file**, not the shell's current directory. NJOY's `njoy_executable` can be
-an executable name found on `$PATH` or an absolute executable path. For NJOY
-sampling, `include_reference` must be `true`; the existing NJOY batch
+an executable name found on `$PATH` or an absolute executable path. If your
+shell defines an NJOY alias, configure the path to its executable in the TOML.
+For NJOY sampling, `include_reference` must be `true`; the existing NJOY batch
 orchestrator always processes `ensemble.reference` as `sample_000`. NCrystal
 can set `include_reference = false`, in which case only stochastic samples are
 produced, numbered from `sample_001`.

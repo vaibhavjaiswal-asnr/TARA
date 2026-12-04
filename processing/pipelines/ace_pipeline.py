@@ -18,7 +18,7 @@ class UniversalAcePipeline:
     them into final ACE libraries for Monte Carlo transport.
     """
 
-    def __init__(self, njoy_exec: str, n_jobs: int = -1):
+    def __init__(self, njoy_exec: str, n_jobs: int = -1, *, max_in_flight: int | None = None):
         """
         Parameters
         ----------
@@ -27,8 +27,11 @@ class UniversalAcePipeline:
         n_jobs : int
             Requested parallel workers. ``-1`` uses the shared HPC-aware
             worker policy with two reserved cores by default.
+        max_in_flight : int or None, optional
+            Maximum submitted ACE jobs in each scheduling window.
         """
-        self.orchestrator = NjoyBatchOrchestrator(njoy_exec=njoy_exec, n_jobs=n_jobs)
+        limits = {} if max_in_flight is None else {"max_in_flight": max_in_flight}
+        self.orchestrator = NjoyBatchOrchestrator(njoy_exec=njoy_exec, n_jobs=n_jobs, **limits)
 
     def run(
         self, 

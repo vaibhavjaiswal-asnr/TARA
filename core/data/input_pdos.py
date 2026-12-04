@@ -69,6 +69,58 @@ class PhononSpectra:
                 "It is physically invalid and should ONLY be used for visual previewing."
             )
 
+    @classmethod
+    def from_standardized(
+        cls, energy_grid, density, *, original_starts_at_zero: bool,
+        normalized: bool = True,
+    ) -> "PhononSpectra":
+        """Restore validated physical arrays without preprocessing or renormalizing.
+
+        Parameters
+        ----------
+        energy_grid : array_like
+            One-dimensional energy coordinates in eV, starting at zero.
+        density : array_like
+            One-dimensional phonon density in inverse eV on that grid.
+        original_starts_at_zero : bool
+            Whether the original input started at zero before standardization.
+        normalized : bool, optional
+            Require unit area by default. Set to False for unnormalized previews.
+
+        Returns
+        -------
+        PhononSpectra
+            Spectrum owning copies of the supplied float64 arrays.
+
+        Raises
+        ------
+        PhononSpectraError
+            If the standardized arrays, area, or origin flag are invalid.
+        """
+        if not isinstance(normalized, (bool, np.bool_)):
+            raise PhononSpectraError("normalized must be Boolean.")
+        if np.iscomplexobj(energy_grid) or np.iscomplexobj(density):
+            raise PhononSpectraError("Standardized spectrum values must be real.")
+        x = np.array(energy_grid, dtype=np.float64, copy=True)
+        y = np.array(density, dtype=np.float64, copy=True)
+        if x.ndim != 1 or x.size < 2 or x.shape != y.shape or x[0] != 0.0:
+            raise PhononSpectraError(
+                "Standardized spectrum needs matching one-dimensional arrays "
+                "with at least two points and an exact zero-energy origin."
+            )
+        if not isinstance(original_starts_at_zero, (bool, np.bool_)):
+            raise PhononSpectraError("original_starts_at_zero must be Boolean.")
+        spectrum = cls.__new__(cls)
+        spectrum.original_starts_at_zero = bool(original_starts_at_zero)
+        spectrum._pdos = pd.Series(y, index=x)
+        spectrum._validate()
+        area = spectrum.integral
+        if not np.isfinite(area):
+            raise PhononSpectraError("Standardized spectrum area must be finite.")
+        if normalized and not np.isclose(area, 1.0, rtol=0.0, atol=1e-12):
+            raise PhononSpectraError("A normalized standardized spectrum must have unit area.")
+        return spectrum
+
     @property
     def pdos(self) -> pd.Series:
         """

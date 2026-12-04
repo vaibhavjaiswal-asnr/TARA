@@ -16,10 +16,12 @@ import uuid
 
 from endf_parserpy import EndfParserPy
 
+from common.validation import require_existing_file
 from core.data.input_pdos import PhononSpectra
 from core.data.material_scattering import MaterialScatteringModel
 from input_output.leapr.core import LeaprFile
 from input_output.leapr.workflows import serialize_leapr_spectrum, serialize_leapr_material
+from processing.backends.njoy_executable import resolve_njoy_executable
 from processing.deck_builders.leapr_builder import build_analysis_deck
 
 
@@ -145,28 +147,25 @@ class NjoyProcessor:
 
         Parameters
         ----------
-        provided_path : str
-            Configured NJOY executable path or name.
+        provided_path : str or None
+            Configured NJOY executable path or name. If omitted, use
+            TARA_NJOY_EXEC or look up njoy on PATH.
 
         Returns
         -------
         str
             Validated NJOY executable path.
+
+        Raises
+        ------
+        FileNotFoundError
+            If the configured or default executable cannot be resolved.
         """
-        if provided_path:
-            resolved_path = provided_path
-        elif os.environ.get("TARA_NJOY_EXEC"):
-            resolved_path = os.environ.get("TARA_NJOY_EXEC")
-        else:
-            resolved_path = shutil.which("njoy")
-
-        if not resolved_path or not Path(resolved_path).is_file():
-            raise FileNotFoundError(
-                "NJOY executable not found. Please ensure 'njoy' is in your PATH, "
-                "set the TARA_NJOY_EXEC environment variable, or pass the path explicitly."
-            )
-
-        return str(Path(resolved_path).resolve())
+        configured = provided_path or os.environ.get("TARA_NJOY_EXEC")
+        if configured and Path(configured).is_file():
+            # Preserve bare filenames supplied as paths by existing Python callers.
+            configured = Path(configured).absolute()
+        return str(resolve_njoy_executable(configured or "njoy"))
 
     def _initialize_analysis_template(
         self,
@@ -272,10 +271,9 @@ class NjoyProcessor:
         for tape_name, source_path in input_tapes.items():
             cls._validate_tape_name(tape_name)
             source = Path(source_path).resolve()
-            if not source.is_file():
-                raise FileNotFoundError(
-                    f"NJOY input for {tape_name} not found at: {source}"
-                )
+            require_existing_file(
+                source, message=f"NJOY input for {tape_name} not found at: {source}",
+            )
             shutil.copy(str(source), str(run_dir / tape_name))
 
     @contextmanager
@@ -359,6 +357,8 @@ class NjoyProcessor:
         thermr_tol: float = 0.05,
         thermr_nbin: int = 16,
         export_full_spectra: bool = False,
+        material_state: str | None = None,
+        reference_temperature_k: float | None = None,
     ) -> Iterator[NjoyExecution]:
         """Prepare and execute one Analyzer spectrum through NJOY transiently.
 
@@ -376,6 +376,10 @@ class NjoyProcessor:
             Number of THERMR angular bins.
         export_full_spectra : bool, optional
             Export continuous ND=0 spectra instead of native sampled modes.
+        material_state : {"solid", "liquid"} or None, optional
+            Fixed-reference solid, exact-tabulated liquid, or legacy selection.
+        reference_temperature_k : float or None, optional
+            Source card label in kelvin for the fixed-solid pathway.
 
         Yields
         ------
@@ -383,11 +387,18 @@ class NjoyProcessor:
             Transient NJOY execution context.
         """
         self._require_analysis_template()
+        leapr_options = {}
+        if material_state is not None or reference_temperature_k is not None:
+            leapr_options = {
+                "material_state": material_state,
+                "reference_temperature_k": reference_temperature_k,
+            }
         leapr_module_text = serialize_leapr_spectrum(
             self._leapr_template,
             spectrum,
             temperature=temperature,
             export_full_spectra=export_full_spectra,
+            **leapr_options,
         )
         with self._execute_analysis_deck(
             leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,

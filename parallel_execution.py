@@ -9,6 +9,7 @@ import concurrent.futures
 import multiprocessing
 import os
 from collections.abc import Callable, Iterable, Mapping
+from itertools import islice
 from typing import Any, Optional, TypeVar
 
 
@@ -159,6 +160,7 @@ def run_parallel(
     calls: Iterable[tuple[tuple[Any, ...], Mapping[str, Any]]],
     *,
     n_jobs: Optional[int] = -1,
+    max_in_flight: int | None = None,
 ) -> list[_Result]:
     """Run ordered, independent worker calls using the central CPU policy.
 
@@ -170,24 +172,37 @@ def run_parallel(
         Positional and keyword arguments for each call, lazily generated.
     n_jobs : int or None, default=-1
         Worker request, clamped to the allocated CPUs.
+    max_in_flight : int or None, optional
+        Maximum calls admitted before waiting for that group to finish.
+        None preserves Joblib's normal scheduling. A small window can leave
+        workers idle when job durations vary. Use n_jobs to cap active workers.
 
     Returns
     -------
     list
-        Results in input order; worker exceptions propagate unchanged.
-
-    Notes
-    -----
-    Joblib uses its default ``loky`` backend for multiple workers and honors
-    a caller's ``parallel_backend`` context (for example, during testing).
+        Results in input order. Worker exceptions propagate unchanged.
+        The window bounds submitted work, while this API retains all results.
     """
+    if max_in_flight is not None and (type(max_in_flight) is not int or max_in_flight <= 0):
+        raise ValueError("max_in_flight must be a positive integer or None.")
     workers = resolve_n_jobs(n_jobs)
+    if max_in_flight is not None:
+        workers = min(workers, max_in_flight)
     if workers == 1:
         return [worker(*args, **kwargs) for args, kwargs in calls]
+
     from joblib import Parallel, delayed
-    return Parallel(n_jobs=workers)(
-        delayed(worker)(*args, **kwargs) for args, kwargs in calls
-    )
+
+    jobs = (delayed(worker)(*args, **kwargs) for args, kwargs in calls)
+    if max_in_flight is None:
+        return Parallel(n_jobs=workers)(jobs)
+
+    results = []
+    with Parallel(n_jobs=workers) as pool:
+        while group := list(islice(jobs, max_in_flight)):
+            results.extend(pool(group))
+            del group  # Release completed inputs before materializing the next window.
+    return results
 
 
 def create_executor(max_workers: Optional[int] = None) -> concurrent.futures.ProcessPoolExecutor:

@@ -28,6 +28,12 @@ import numpy as np
 from numba import njit, prange
 from scipy.interpolate import PchipInterpolator
 
+from common.validation import (
+    require_finite_array,
+    require_ndim,
+    require_nonnegative_array,
+)
+
 
 DEFAULT_VALLEY_SEARCH_RADIUS_MEV = 3.0
 DEFAULT_VALLEY_SMOOTHING_MEV = 0.5
@@ -725,21 +731,17 @@ def _validate_inputs(
             "The number of spatial boundaries must match the number of shifts."
         )
 
-    if not np.all(np.isfinite(x_grid)):
-        raise ValueError("x_grid contains non-finite values.")
+    require_finite_array(x_grid, message="x_grid contains non-finite values.")
 
-    if not np.all(np.isfinite(y_density)):
-        raise ValueError("y_density contains non-finite values.")
+    require_finite_array(y_density, message="y_density contains non-finite values.")
 
-    if not np.all(np.isfinite(shifts)):
-        raise ValueError("shifts contains non-finite values.")
+    require_finite_array(shifts, message="shifts contains non-finite values.")
 
     # Examine adjacent grid differences to enforce ordering or locate transitions.
     if np.any(np.diff(x_grid) <= 0.0):
         raise ValueError("x_grid must be strictly increasing.")
 
-    if np.any(x_grid < 0.0):
-        raise ValueError("The energy grid cannot contain negative energies.")
+    require_nonnegative_array(x_grid, message="The energy grid cannot contain negative energies.")
 
     for i, (start, end) in enumerate(boundaries):
         if not np.isfinite(start) or not np.isfinite(end):
@@ -839,15 +841,14 @@ def _merge_covering_segments(segments, tolerance):
     return merged
 
 
-def _build_covering_segments(
+def _prepare_covering_segments(
     x_min: float,
     x_max: float,
     boundaries: Sequence[Tuple[float, float]],
-    shifts_eV: np.ndarray,
     tolerance: float,
 ) -> List[_Segment]:
     """
-    Build a complete non-overlapping segment cover.
+    Prepare the source intervals shared by all translations on one topology.
 
     Parameters
     ----------
@@ -857,15 +858,13 @@ def _build_covering_segments(
         Maximum source energy.
     boundaries : sequence of tuple of float
         Requested domains.
-    shifts_eV : numpy.ndarray
-        Per-domain shifts in eV.
     tolerance : float
         Numerical tolerance used when comparing adjacent boundaries.
 
     Returns
     -------
     list of _Segment
-        Covering segments, including zero-shift gaps when needed.
+        Source intervals tagged with their domain index, including any gaps.
 
     Raises
     ------
@@ -874,10 +873,8 @@ def _build_covering_segments(
     """
     requested = sorted(
         [
-            (float(start), float(end), float(shift), i)
-            for i, ((start, end), shift) in enumerate(
-                zip(boundaries, shifts_eV)
-            )
+            (float(start), float(end), i)
+            for i, (start, end) in enumerate(boundaries)
         ],
         key=lambda item: item[0],
     )
@@ -885,7 +882,7 @@ def _build_covering_segments(
     segments: List[_Segment] = []
     cursor = x_min
 
-    for start, end, shift, source_index in requested:
+    for start, end, source_index in requested:
         if end <= x_min or start >= x_max:
             continue
 
@@ -916,7 +913,7 @@ def _build_covering_segments(
                 _Segment(
                     start=start,
                     end=end,
-                    shift_eV=shift,
+                    shift_eV=0.0,
                     source_index=source_index,
                 )
             )
@@ -942,6 +939,33 @@ def _build_covering_segments(
             )
         ]
 
+    return segments
+
+
+def _shift_covering_segments(cover, shifts_eV, tolerance):
+    """Apply one sample's shifts to a prepared cover and merge equal shifts.
+
+    Parameters
+    ----------
+    cover : list of _Segment
+        Source intervals, with a domain index for each non-gap interval.
+    shifts_eV : numpy.ndarray
+        Translations in eV ordered by the originally requested domains.
+    tolerance : float
+        Endpoint tolerance in eV.
+
+    Returns
+    -------
+    list of _Segment
+        Shifted covering intervals after coalescing equal neighbors.
+    """
+    segments = [
+        segment if segment.source_index is None else _Segment(
+            start=segment.start, end=segment.end,
+            shift_eV=float(shifts_eV[segment.source_index]), source_index=segment.source_index,
+        )
+        for segment in cover
+    ]
     return _merge_covering_segments(segments, tolerance)
 
 
@@ -1628,18 +1652,55 @@ def build_translation_plan(
         shifts=shifts,
     )
 
-    shifts_eV = shifts / 1000.0
-    dx = abs(_mean_dx(x_grid))
-    tolerance = max(2.0 * dx, _EPS)
-
-    segments = _build_covering_segments(
-        x_min=float(x_grid[0]),
-        x_max=float(x_grid[-1]),
-        boundaries=boundaries,
-        shifts_eV=shifts_eV,
-        tolerance=tolerance,
+    tolerance = max(2.0 * abs(_mean_dx(x_grid)), _EPS)
+    cover = _prepare_covering_segments(
+        x_min=float(x_grid[0]), x_max=float(x_grid[-1]),
+        boundaries=boundaries, tolerance=tolerance,
     )
+    segments = _shift_covering_segments(cover, shifts / 1000.0, tolerance)
+    diagnostics = _translation_diagnostics(
+        x_grid=x_grid, y_density=y_density, segments=segments,
+        snap_boundaries_to_valleys=snap_boundaries_to_valleys,
+        valley_search_radius_meV=valley_search_radius_meV,
+        valley_smoothing_meV=valley_smoothing_meV,
+        reconstruction_guard_meV=reconstruction_guard_meV,
+        shift_guard_factor=shift_guard_factor, min_guard_points=min_guard_points,
+    )
+    trusted_masks = _trusted_segment_masks(
+        x_grid, diagnostics.segment_ranges, diagnostics.reconstruction_guard_widths,
+    )
+    return segments, trusted_masks, diagnostics
 
+
+def _translation_diagnostics(
+    x_grid, y_density, segments, *, snap_boundaries_to_valleys,
+    valley_search_radius_meV, valley_smoothing_meV, reconstruction_guard_meV,
+    shift_guard_factor, min_guard_points,
+) -> TranslationDiagnostics:
+    """Calculate the valley and guard geometry for one amplitude-modified spectrum.
+
+    Parameters
+    ----------
+    x_grid, y_density : numpy.ndarray
+        Source energy grid in eV and one density row.
+    segments : list of _Segment
+        Shifted and merged source intervals for this row.
+    snap_boundaries_to_valleys : bool
+        Whether to snap internal boundaries to nearby valleys.
+    valley_search_radius_meV, valley_smoothing_meV : float
+        Search radius and smoothing scale in meV for valley detection.
+    reconstruction_guard_meV : float
+        Minimum source-space guard width in meV.
+    shift_guard_factor : float
+        Factor relating each guard to its neighboring relative shift.
+    min_guard_points : int
+        Minimum number of grid intervals removed beside each boundary.
+
+    Returns
+    -------
+    TranslationDiagnostics
+        Source ranges, segment shifts, and sample-specific valley and guard geometry.
+    """
     nominal_boundaries = np.asarray(
         [segment.end for segment in segments[:-1]],
         dtype=float,
@@ -1691,17 +1752,13 @@ def build_translation_plan(
         ),
     )
 
-    trusted_masks = _trusted_segment_masks(x_grid, segment_ranges, reconstruction_guards)
-
-    diagnostics = TranslationDiagnostics(
+    return TranslationDiagnostics(
         nominal_boundaries=nominal_boundaries,
         effective_boundaries=effective_boundaries,
         reconstruction_guard_widths=reconstruction_guards,
         segment_shifts_eV=segment_shifts_eV,
         segment_ranges=segment_ranges,
     )
-
-    return segments, trusted_masks, diagnostics
 
 
 def _translated_trusted_nodes(x_grid, y_density, diagnostics, *, freeze_origin):
@@ -2193,8 +2250,7 @@ def _validate_translation_batch(x_grid, y_density, shifts, boundaries) -> None:
     boundaries : sequence of tuple of float
         Energy bounds for the domains.
     """
-    if x_grid.ndim != 1:
-        raise ValueError("x_grid must be one-dimensional.")
+    require_ndim(x_grid, 1, message="x_grid must be one-dimensional.")
     if y_density.ndim != 2 or y_density.shape[1] != x_grid.size:
         raise ValueError(
             "y_density must have shape (n_samples, len(x_grid))."
@@ -2209,19 +2265,21 @@ def _validate_translation_batch(x_grid, y_density, shifts, boundaries) -> None:
         )
 
 
-def _plan_translation_rows(x_grid, y_density, shifts, dx, plan, freeze_origin):
+def _plan_translation_rows(x_grid, y_density, boundaries, shifts, dx, plan, freeze_origin):
     """Build trusted reconstruction nodes and record each sample's output support.
 
     Parameters
     ----------
     x_grid, y_density : numpy.ndarray
         Base energy coordinates in eV and sample density rows.
+    boundaries : sequence of tuple of float
+        Shared source domains in eV.
     shifts : numpy.ndarray
         Sample-by-domain translations in meV.
     dx : float
         Mean spacing in eV used to extend the base grid.
     plan : callable
-        Translation plan builder configured with the shared domain options.
+        Sample-specific diagnostics builder configured with the shared options.
     freeze_origin : bool
         Keep the first original coordinate anchored.
 
@@ -2236,6 +2294,8 @@ def _plan_translation_rows(x_grid, y_density, shifts, dx, plan, freeze_origin):
     node_sets = []
     max_nodes = 0
     max_sample_length = x_grid.size
+    tolerance = max(2.0 * dx, _EPS)
+    cover = None
 
     # Geometry remains sample dependent because valley locations depend on the
     # amplitude-modified spectrum. Build only the trusted node sets in Python;
@@ -2248,11 +2308,20 @@ def _plan_translation_rows(x_grid, y_density, shifts, dx, plan, freeze_origin):
             x_nodes = x_grid.copy()
             y_nodes = y_density[sample_idx].copy()
         else:
-            _, _, diagnostics = plan(
-                y_density=y_density[sample_idx], shifts=sample_shifts,
-            )
+            row = y_density[sample_idx]
+            if cover is None:
+                # A batch with only zero shifts never needs a translation plan.
+                _validate_inputs(x_grid, row, boundaries, sample_shifts)
+                cover = _prepare_covering_segments(
+                    float(x_grid[0]), float(x_grid[-1]), boundaries, tolerance,
+                )
+            else:
+                require_finite_array(row, message="y_density contains non-finite values.")
+                require_finite_array(sample_shifts, message="shifts contains non-finite values.")
+            segments = _shift_covering_segments(cover, sample_shifts / 1000.0, tolerance)
+            diagnostics = plan(y_density=row, segments=segments)
             x_nodes, y_nodes = _translated_trusted_nodes(
-                x_grid, y_density[sample_idx], diagnostics, freeze_origin=freeze_origin,
+                x_grid, row, diagnostics, freeze_origin=freeze_origin,
             )
 
         extension_eV = max(0.0, float(x_nodes[-1] - x_grid[-1]))
@@ -2389,9 +2458,8 @@ def apply_spatial_warp_batch(
     _validate_translation_batch(x_grid, y_density, shifts, boundaries)
 
     plan = partial(
-        build_translation_plan,
+        _translation_diagnostics,
         x_grid=x_grid,
-        boundaries=boundaries,
         snap_boundaries_to_valleys=snap_boundaries_to_valleys,
         valley_search_radius_meV=valley_search_radius_meV,
         valley_smoothing_meV=valley_smoothing_meV,
@@ -2401,7 +2469,7 @@ def apply_spatial_warp_batch(
     )
     dx = abs(_mean_dx(x_grid))
     node_sets, sample_lengths, max_nodes, max_sample_length = _plan_translation_rows(
-        x_grid, y_density, shifts, dx, plan, freeze_origin,
+        x_grid, y_density, boundaries, shifts, dx, plan, freeze_origin,
     )
 
     output_grid = _resolve_translation_output_grid(x_grid, output_grid, max_sample_length, dx)

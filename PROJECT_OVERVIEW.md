@@ -8,6 +8,9 @@ TARA is a stochastic sampling framework designed to generate, perturb, and proce
 
 The system separates mathematical modeling, statistical analysis, external-format translation, production processing, and user orchestration into strictly isolated domains.
 
+The [deterministic reconstruction API](docs/sections/07_spectrum-reconstruction.md)
+replays vibrational spectra from a standardized reference and recorded perturbations.
+
 ---
 
 ## 2. Architectural Philosophy

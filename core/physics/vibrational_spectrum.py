@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from numpy.typing import ArrayLike
 
+from common.validation import require_finite_nonnegative
 from core.data.input_pdos import PhononSpectra
 from core.data.material_scattering import DiscreteOscillator
 
@@ -36,8 +37,7 @@ def _validate_sigma(oscillator_sigma_ev: float) -> float:
         If ``oscillator_sigma_ev`` is nonfinite or negative.
     """
     sigma = float(oscillator_sigma_ev)
-    if not np.isfinite(sigma) or sigma < 0.0:
-        raise ValueError("oscillator_sigma_ev must be finite and nonnegative.")
+    require_finite_nonnegative(sigma, message="oscillator_sigma_ev must be finite and nonnegative.")
     return sigma
 
 
@@ -122,7 +122,11 @@ def _build_uniform_grid(
         delta /= max(1, subdiv)
     margin = max(2.0 * delta, _GAUSSIAN_MARGIN_SIGMAS * oscillator_sigma_ev) if active else 0.0
     upper = max(float(source[-1]), max(active, default=0.0) + margin)
-    return np.arange(int(np.ceil(upper / delta)) + 1, dtype=float) * delta
+    last_interval = int(np.ceil(upper / delta))
+    # Subdividing the source spacing can round the last knot below the endpoint.
+    if last_interval * delta < upper:
+        last_interval += 1
+    return np.arange(last_interval + 1, dtype=float) * delta
 
 
 def _validate_uniform_grid(grid: np.ndarray, source_end: float) -> None:
@@ -436,8 +440,7 @@ def reconstruct_vibrational_spectrum(
     """
     modes = tuple(oscillators)
     weight = float(continuous_weight)
-    if not np.isfinite(weight) or weight < 0.0:
-        raise ValueError("Continuous weight must be finite and nonnegative.")
+    require_finite_nonnegative(weight, message="Continuous weight must be finite and nonnegative.")
     sigma = _validate_sigma(oscillator_sigma_ev)
 
     grid = _resolve_uniform_grid(
