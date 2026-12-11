@@ -4,8 +4,11 @@ Batch orchestrator for high-throughput NCrystal ENDF generation.
 import logging
 import csv
 from fractions import Fraction
+from functools import partial
 from math import lcm
 import json
+from threading import local
+from uuid import uuid4
 import warnings
 
 import numpy as np
@@ -15,6 +18,7 @@ from pathlib import Path
 from typing import Dict, Any
 from parallel_execution import run_parallel
 
+from common.validation import require_existing_file
 from processing.backends.ncrystal_processor import NcrystalProcessor
 from input_output.ncrystal.liquids import (load_liquid_ncmat, parse_custom_liquids, replace_vdos)
 from input_output.ncrystal.material_adapter import fold_solidlike_vdos
@@ -23,6 +27,20 @@ from input_output.ncrystal.writer import NCrystalWriter  # Assuming this maps to
 from core.data.input_pdos import PhononSpectra
 
 logger = logging.getLogger(__name__)
+_solid_template_cache = local()
+
+
+def _solid_template_processor(base_ncmat_file, temperature, batch_id):
+    """Reuse a prepared solid template on one worker within one batch."""
+    key = (batch_id, base_ncmat_file, temperature)
+    cached = getattr(_solid_template_cache, "entry", None)
+    if batch_id is not None and cached is not None and cached[0] == key:
+        return cached[1]
+
+    processor = NcrystalProcessor(base_ncmat_file=base_ncmat_file, temperature=temperature)
+    if batch_id is not None:
+        _solid_template_cache.entry = (key, processor)
+    return processor
 
 
 class NcrystalBatchOrchestrator:
@@ -30,15 +48,18 @@ class NcrystalBatchOrchestrator:
     Manages the parallel conversion of a TARA ensemble into ENDF tapes via ncmat2endf.
     """
 
-    def __init__(self, n_jobs: int = -1):
+    def __init__(self, n_jobs: int = -1, *, max_in_flight: int | None = None):
         """Initialize the NCrystal batch runner and its ENDF validator.
 
         Parameters
         ----------
         n_jobs : int, default=-1
             Requested worker count.
+        max_in_flight : int or None, optional
+            Maximum submitted jobs in each scheduling window.
         """
         self.n_jobs = n_jobs
+        self._dispatch_limits = {} if max_in_flight is None else {"max_in_flight": max_in_flight}
         self.validator = EndfValidator()
 
     def generate_ensemble_sab_tapes(
@@ -57,8 +78,8 @@ class NcrystalBatchOrchestrator:
 
         When requested, ``ensemble.reference`` is saved as ``sample_000``;
         stochastic ``ensemble[i]`` is saved as ``sample_{i+1:03d}``. Each
-        task owns its own NCrystal processor and temporary NCMAT, so tasks
-        may execute in independent joblib worker processes.
+        worker reuses its prepared NCrystal template within the batch. Each
+        sample uses a clone of the template and its own temporary NCMAT.
 
         Use ``NcrystalBatchOrchestrator(n_jobs=1)`` for sequential execution,
         ``n_jobs=2`` for two workers, or ``n_jobs=-1`` for the
@@ -96,8 +117,7 @@ class NcrystalBatchOrchestrator:
         """
         if include_reference and ensemble.reference is None:
             raise ValueError("The ensemble has no reference spectrum (sample_000).")
-        if not Path(base_ncmat_file).is_file():
-            raise FileNotFoundError(f"NCrystal template not found: {base_ncmat_file}")
+        require_existing_file(base_ncmat_file, message=f"NCrystal template not found: {base_ncmat_file}")
         if not atom_label:
             raise ValueError("atom_label must identify the NCrystal target element.")
         if temperature <= 0:
@@ -118,7 +138,7 @@ class NcrystalBatchOrchestrator:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         results = run_parallel(
-            self._generate_tape_from_template,
+            partial(self._generate_tape_from_template, batch_id=uuid4().hex),
             self._template_generation_calls(
                 ensemble=ensemble,
                 output_dir=out_dir,
@@ -128,7 +148,7 @@ class NcrystalBatchOrchestrator:
                 elastic_mode=elastic_mode,
                 include_reference=include_reference,
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
 
         self._raise_invalid_solid_batch(results, ensemble, include_reference)
@@ -220,11 +240,17 @@ class NcrystalBatchOrchestrator:
         )
 
         if options.get("capture_library") is not None:
-            results = run_parallel(generate_liquid_tape, self._liquid_capture_calls(base_calls, options), n_jobs=self.n_jobs)
+            results = run_parallel(
+                generate_liquid_tape, self._liquid_capture_calls(base_calls, options),
+                n_jobs=self.n_jobs, **self._dispatch_limits,
+            )
         else:
             with tempfile.TemporaryDirectory(prefix="tara_liquid_capture_") as build_dir:
                 options["capture_library"] = str(build_capture_library(build_dir))
-                results = run_parallel(generate_liquid_tape, self._liquid_capture_calls(base_calls, options), n_jobs=self.n_jobs)
+                results = run_parallel(
+                    generate_liquid_tape, self._liquid_capture_calls(base_calls, options),
+                    n_jobs=self.n_jobs, **self._dispatch_limits,
+                )
         failures = [(sid, error) for sid, path, error in results if path is None]
         if failures:
             raise RuntimeError(f"Liquid MF7 generation failed: {failures}")
@@ -410,6 +436,8 @@ class NcrystalBatchOrchestrator:
         temperature: float,
         atom_label: str,
         elastic_mode: str,
+        *,
+        batch_id: str | None = None,
     ):
         """Generate one tape, isolated from the other parallel workers.
 
@@ -431,6 +459,8 @@ class NcrystalBatchOrchestrator:
             Target NCrystal element or isotope label.
         elastic_mode : str
             Configured elastic scattering mode.
+        batch_id : str or None, optional
+            Identifier restricting prepared template reuse to the current batch.
 
         Returns
         -------
@@ -440,10 +470,7 @@ class NcrystalBatchOrchestrator:
         processor = None
         state = None
         try:
-            processor = NcrystalProcessor(
-                base_ncmat_file=base_ncmat_file,
-                temperature=temperature,
-            )
+            processor = _solid_template_processor(base_ncmat_file, temperature, batch_id)
             state = processor.create_analysis_state(
                 sample_index=sample_index,
                 spectrum=spectrum,
@@ -501,7 +528,7 @@ class NcrystalBatchOrchestrator:
                 ((sample_id, spectra, config, str(out_dir_path / f"{sample_id}_sab.endf")), {})
                 for sample_id, spectra in spectra_ensemble.items()
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
 
         successful_tapes = {sid: path for sid, path in results if path is not None}

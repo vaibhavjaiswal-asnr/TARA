@@ -890,8 +890,7 @@ def _build_event_basis(
 
 @njit(inline="always")
 def _displacement_at_energy(
-    x_value, event_positions, jumps, width_scale, freeze_origin,
-    atol, min_width, max_distortion,
+    x_value, jumps, widths, left_edges, freeze_origin,
 ) -> float:
     """Sum the smooth displacement contributions at one energy.
 
@@ -899,46 +898,26 @@ def _displacement_at_energy(
     ----------
     x_value : float
         Energy coordinate in eV.
-    event_positions, jumps : numpy.ndarray
-        Energy and displacement change in eV for each event.
-    width_scale : float
-        Common widening multiplier for nearby transitions.
+    jumps : numpy.ndarray
+        Displacement change in eV for each event.
+    widths, left_edges : numpy.ndarray
+        Prepared transition widths and left edges in eV for active events.
     freeze_origin : bool
         Keep the acoustic origin fixed.
-    atol : float
-        Coordinate tolerance for identifying an origin event.
-    min_width : float
-        Minimum allowed transition width in eV.
-    max_distortion : float
-        Target bound on the slope of an isolated event.
 
     Returns
     -------
     float
         Total displacement in eV.
     """
-    n_events = event_positions.size
     displacement = 0.0
 
-    for event_idx in range(n_events):
+    for event_idx in range(jumps.size):
         jump = jumps[event_idx]
         if abs(jump) <= 1e-15:
             continue
 
-        base_width = max(
-            min_width,
-            1.05 * np.pi * abs(jump)
-            / (2.0 * max_distortion),
-        )
-        width = base_width * width_scale
-        position = event_positions[event_idx]
-
-        if freeze_origin and abs(position) <= atol:
-            normalized = (x_value - position) / width
-        else:
-            left_edge = position - 0.5 * width
-            normalized = (x_value - left_edge) / width
-
+        normalized = (x_value - left_edges[event_idx]) / widths[event_idx]
         if normalized <= 0.0:
             step = 0.0
         elif normalized >= 1.0:
@@ -987,6 +966,27 @@ def _write_candidate_map(
     bool
         Whether the written coordinates are strictly increasing.
     """
+    # Transition geometry is constant across the grid for this attempt.
+    widths = np.empty(jumps.size, dtype=np.float64)
+    left_edges = np.empty(jumps.size, dtype=np.float64)
+    for event_idx in range(jumps.size):
+        jump = jumps[event_idx]
+        if abs(jump) <= 1e-15:
+            continue
+
+        base_width = max(
+            min_width,
+            1.05 * np.pi * abs(jump)
+            / (2.0 * max_distortion),
+        )
+        width = base_width * width_scale
+        position = event_positions[event_idx]
+        widths[event_idx] = width
+        if freeze_origin and abs(position) <= atol:
+            left_edges[event_idx] = position
+        else:
+            left_edges[event_idx] = position - 0.5 * width
+
     n_energy = x_padded.size
     previous_x = 0.0
     monotonic = True
@@ -994,8 +994,7 @@ def _write_candidate_map(
     for energy_idx in range(n_energy):
         x_value = x_padded[energy_idx]
         displacement = _displacement_at_energy(
-            x_value, event_positions, jumps, width_scale, freeze_origin,
-            atol, min_width, max_distortion,
+            x_value, jumps, widths, left_edges, freeze_origin,
         )
         mapped = x_value + displacement
         output[energy_idx] = mapped
@@ -1093,7 +1092,8 @@ def _build_monotonic_displacement_rows(
     The previous vectorized implementation allocated one or more full
     ``(n_samples, n_energy)`` temporary arrays for every topology event and
     widening iteration. This fused kernel evaluates the raised-cosine events
-    directly inside compiled loops, retaining only the final coordinate matrix.
+    directly inside compiled loops, using only two event-sized scratch arrays
+    for each candidate map in addition to the batch outputs.
     """
     n_samples = event_jumps.shape[0]
     n_energy = x_padded.size

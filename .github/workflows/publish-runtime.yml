@@ -1,0 +1,65 @@
+name: Publish TARA CI runtime
+
+on:
+  schedule:
+    - cron: '17 4 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: tara-ci-runtime
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build and smoke-test candidate
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-ci"
+          candidate="$image:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "CANDIDATE=$candidate" >> "$GITHUB_ENV"
+          docker build --pull --file .github/ci/Dockerfile \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag "$candidate" .
+          docker run --rm --volume "$PWD:/checkout:ro" --workdir /checkout \
+            --env PYTHONPATH=/checkout --env PYTHONDONTWRITEBYTECODE=1 \
+            "$candidate" python .github/ci/smoke.py
+
+      - name: Push candidate and verify the published digest anonymously
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$CANDIDATE"
+          digest=$(docker buildx imagetools inspect "$CANDIDATE" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          published="$IMAGE@$digest"
+          echo "PUBLISHED=$published" >> "$GITHUB_ENV"
+          docker image rm "$CANDIDATE"
+
+          anonymous_config=$(mktemp -d)
+          trap 'rm -rf "$anonymous_config"' EXIT
+          if ! DOCKER_CONFIG="$anonymous_config" docker pull "$published"; then
+            echo "::error::Make the GHCR package public, then rerun this workflow to verify the digest anonymously."
+            exit 1
+          fi
+          DOCKER_CONFIG="$anonymous_config" docker run --rm --pull=never \
+            --volume "$PWD:/checkout:ro" --workdir /checkout \
+            --env PYTHONPATH=/checkout --env PYTHONDONTWRITEBYTECODE=1 \
+            "$published" python .github/ci/smoke.py
+
+      - name: Advance verified tag
+        run: |
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:verified" "$PUBLISHED"
+          digest=$(docker buildx imagetools inspect "$IMAGE:verified" --format '{{.Manifest.Digest}}')
+          test "$IMAGE@$digest" = "$PUBLISHED"
+          printf 'Verified runtime: `%s`\n' "$PUBLISHED" | tee -a "$GITHUB_STEP_SUMMARY"

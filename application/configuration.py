@@ -12,6 +12,8 @@ from pathlib import Path
 import tomllib
 from typing import Any
 
+from common.validation import require_existing_file
+
 
 class ApplicationConfigError(ValueError):
     """Raised when an application TOML file has invalid settings."""
@@ -23,6 +25,8 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "base_endf_file": str,
         "temperature_k": float,
         "state": str,
+        "fixed_solid_reference": bool,
+        "reference_temperature_k": float,
         "leapr_file": str,
         "ncmat_file": str,
         "ncrystal_builtin": str,
@@ -37,7 +41,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "batch_size": int,
         "sampling_method": str,
     },
-    "execution": {"n_jobs": int, "njoy_executable": str},
+    "execution": {"n_jobs": int, "njoy_executable": str, "max_in_flight": int},
     "sampling": {
         "max_energy_shift_mev": float,
         "max_amplitude_shift_pct": float,
@@ -261,8 +265,7 @@ def _read_toml(source: Path) -> dict[str, Any]:
     ApplicationConfigError
         If the TOML syntax is invalid.
     """
-    if not source.is_file():
-        raise FileNotFoundError(f"ACE configuration not found: {source}")
+    require_existing_file(source, message=f"ACE configuration not found: {source}")
     try:
         with source.open("rb") as stream:
             raw = tomllib.load(stream)
@@ -384,6 +387,13 @@ def _validate_material(sections: dict[str, dict[str, Any]]) -> None:
         raise ApplicationConfigError("[workflow].backend must be 'njoy' or 'ncrystal'.")
     if material.get("state", "solid") not in ("solid", "liquid"):
         raise ApplicationConfigError("[material].state must be solid or liquid.")
+    fixed_solid_reference = material.get("fixed_solid_reference", False)
+    if fixed_solid_reference and (backend != "njoy" or material.get("state", "solid") != "solid"):
+        raise ApplicationConfigError("[material].fixed_solid_reference requires NJOY solid material.")
+    if "reference_temperature_k" in material:
+        if not fixed_solid_reference:
+            raise ApplicationConfigError("[material].reference_temperature_k requires fixed_solid_reference = true.")
+        _number(material["reference_temperature_k"], "[material].reference_temperature_k", positive=True)
     if material.get("state") == "liquid" and "mti" not in sections["ace"]:
         raise ApplicationConfigError("Liquid ACE requires explicit [ace].mti.")
     if material.get("state") == "liquid" and not sections["sampling"]["auto_normalize"]:
@@ -485,6 +495,8 @@ def _validate_execution_controls(sections: dict[str, dict[str, Any]]) -> None:
         raise ApplicationConfigError("[ensemble].random_seed must be in [0, 2**32).")
     if sections["execution"]["n_jobs"] == 0 or sections["execution"]["n_jobs"] < -1:
         raise ApplicationConfigError("[execution].n_jobs must be -1 or a positive integer.")
+    if sections["execution"].get("max_in_flight", 1) <= 0:
+        raise ApplicationConfigError("[execution].max_in_flight must be positive.")
     if sections["ace"]["nbin"] <= 0:
         raise ApplicationConfigError("[ace].nbin must be positive.")
     if not sections["ace"]["suffix"].strip():

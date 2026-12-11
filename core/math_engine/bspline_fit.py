@@ -570,6 +570,9 @@ class BsplineAmplitudePerturber:
         transform = self._transform_cache.get(key)
         if transform is None:
             transform = self._build_topology_transform(boundaries)
+            # Replay can visit arbitrarily many recorded topologies per sampler.
+            if len(self._transform_cache) >= 64:
+                self._transform_cache.pop(next(iter(self._transform_cache)), None)
             self._transform_cache[key] = transform
         return transform
 

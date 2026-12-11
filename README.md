@@ -33,6 +33,8 @@ Unlike standard data perturbation tools, TARA is built to strictly enforce the p
 - **NJOY** for ACE generation. Set `[execution].njoy_executable` in the workflow TOML to an executable name on your PATH or an absolute path. The ACE workflow uses NJOY for the ACE conversion even when NCrystal generates the scattering law.
 
 The Python dependencies are declared in [`pyproject.toml`](pyproject.toml) and installed by pip.
+To use the LEAPR or NCrystal spectrum plotting helpers, install the plotting
+extra with `python -m pip install ".[plot]"` from the repository root.
 
 | Dependency | Requirement |
 | --- | --- |
@@ -88,6 +90,26 @@ python -m pytest -ra
 ```
 
 Pytest reports which tests were skipped and why. Tests that run real NJOY or optional native integrations need the relevant executables, plugin, or inputs.
+
+## Package version updates
+
+Use Bump My Version when preparing an approved package release. A development
+branch such as `tara_v.1.1.5` does not automatically change the installed
+package version. Work from a clean checkout and install the release tool:
+
+```bash
+python -m pip install bump-my-version
+bump-my-version show current_version
+bump-my-version bump --dry-run --verbose patch
+```
+
+Run `bump-my-version bump patch` to apply the previewed increment. Use
+`minor` or `major` for the corresponding increments, or pass an approved
+version explicitly, for example `bump-my-version bump --new-version 1.1.5`.
+The tool updates the package version and its own current version together in
+`pyproject.toml`. Review the diff and run the test suite before committing
+the bump. The tool is configured to leave Git commits, tags, and pushes to
+the maintainer.
 
 ## Repository checks
 

@@ -237,3 +237,54 @@ def test_ensemble_analyzer_extract_returns_requested_aggregates_only():
     assert data.scattering_kernel is not None
     assert data.xs_inelastic is None
     assert -1 not in data.xs_total.index
+
+
+def test_aggregate_only_preserves_outputs_and_metadata():
+    """Keep the original ordering, alignment, reference and sample metadata."""
+    from dataclasses import replace
+
+    class ParserWithDifferential(MockParser):
+        """Attach per-sample metadata and an individual differential table."""
+
+        def parse(self, sample_index, runner_output, **kwargs):
+            """Extend the regression fixture without changing its integral outputs."""
+            result = super().parse(sample_index, runner_output, **kwargs)
+            return replace(
+                result, diff=DifferentialData(sab=pd.DataFrame([[2.0]])),
+                metadata={"identity": sample_index},
+            )
+
+    ensemble = _ensemble()
+    full = EnsembleAnalyzer(ensemble, MockRunner(), ParserWithDifferential(), [3, 1, 0])
+    compact = EnsembleAnalyzer(ensemble, MockRunner(), ParserWithDifferential(), [3, 1, 0])
+    full.compute(parallel=False)
+    compact.compute(n_jobs=1, max_in_flight=2, retain_raw=False)
+
+    assert compact.raw_results == []
+    assert full.raw_results[0].diff.sab is not None
+    pd.testing.assert_frame_equal(compact.reference_result.diff.sab, full.reference_result.diff.sab)
+    pd.testing.assert_frame_equal(compact.xs_total_df, full.xs_total_df)
+    pd.testing.assert_frame_equal(compact.scattering_kernel_dict[0.0253],
+                                  full.scattering_kernel_dict[0.0253])
+    assert compact.extract(["thermo"]).metadata == full.extract(["thermo"]).metadata
+    with pytest.raises(RuntimeError, match="requires compute"):
+        compact.reduce([3])
+    compact.compute(parallel=False)
+    assert compact.reduce([3]).raw_results[0].sample_index == 3
+
+
+def test_worker_discards_differential_before_returning():
+    """Return a compact result without mutating the parser-owned object."""
+    from analyzer.ensemble_analyzer import _isolated_worker
+
+    spectrum = _ensemble().reference
+    runner = MockRunner()
+    parser = MockParser()
+    result = parser.parse(0, None)
+    result.diff.sab = pd.DataFrame([[2.0]])
+    parser.parse = lambda *args: result
+    compact = _isolated_worker(0, spectrum, runner, parser, {}, {}, False)
+    assert compact.diff.sab is None
+    assert compact.integ is result.integ
+    assert result.diff.sab is not None
+    assert runner.cleaned_indices == [0]

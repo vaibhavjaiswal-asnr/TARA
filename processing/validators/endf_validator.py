@@ -1,11 +1,47 @@
+from inspect import signature
 from pathlib import Path
-from endf_parserpy import EndfParserPy
+import logging
 
 from processing.validators.tsl_temperature import validate_tsl_temperature as _validate_tsl_temperature
 
 
+logger = logging.getLogger(__name__)
+
+
+def make_endf_parser():
+    """Create a full ENDF parser with control-record validation enabled.
+
+    Returns
+    -------
+    EndfParserCpp or EndfParserPy
+        A compiled parser when its control-record validation is available,
+        otherwise the compatible Python parser. The fallback is selected only
+        at construction; parsing failures must not be retried with another
+        parser.
+    """
+    import endf_parserpy
+
+    compiled = getattr(endf_parserpy, "EndfParserCpp", None)
+    if compiled is not None:
+        try:
+            supports_validation = "validate_control_records" in signature(compiled).parameters
+        except (TypeError, ValueError):
+            supports_validation = False
+        if supports_validation:
+            try:
+                parser = compiled(validate_control_records=True)
+            except ImportError as exc:
+                logger.debug("Compiled ENDF parser unavailable: %s", exc)
+            else:
+                logger.debug("Using EndfParserCpp with control-record validation")
+                return parser
+
+    logger.debug("Using EndfParserPy")
+    return endf_parserpy.EndfParserPy()
+
+
 class EndfValidator:
-    """Validate ENDF thermal-scattering files before NJOY processing."""
+    """Validate ENDF thermal-scattering files after export or before processing."""
 
     @staticmethod
     def validate_tsl_temperature(
@@ -32,10 +68,9 @@ class EndfValidator:
         )
 
     def __init__(self):
-        # Initialize the parser once to save overhead on multiple validations
         """Initialize the ENDF parser used for subsequent validation.
         """
-        self.parser = EndfParserPy()
+        self.parser = make_endf_parser()
 
     def validate_sab_tape(self, file_path: str) -> bool:
         """

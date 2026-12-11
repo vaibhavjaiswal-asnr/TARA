@@ -120,3 +120,55 @@ def test_executor_clamps_worker_request(monkeypatch):
         parallel.create_executor(max_workers=100)
     assert executor.call_args.kwargs["max_workers"] == 3
     assert executor.call_args.kwargs["mp_context"].get_start_method() != "fork"
+
+
+def test_bounded_execution_consumes_one_window_at_a_time(monkeypatch):
+    """Keep admission bounded while preserving order and reusing the pool."""
+    import joblib
+
+    seen = []
+    executed = []
+    windows = []
+
+    def calls():
+        """Yield lazy task inputs while recording admission."""
+        for n in range(7):
+            seen.append(n)
+            yield ((n,), {})
+
+    def evaluate(n):
+        """Record completed tasks and return the input identity."""
+        executed.append(n)
+        return n
+
+    class Pool:
+        """Observe scheduler submissions before running each group."""
+
+        def __init__(self, *, n_jobs):
+            """Verify that the window also caps the number of active workers."""
+            assert n_jobs == 3
+
+        def __enter__(self):
+            """Enter the only pool for the complete batch."""
+            return self
+
+        def __exit__(self, *exc):
+            """Release the stub pool."""
+
+        def __call__(self, jobs):
+            """Check how far the iterator advanced before running the group."""
+            windows.append(len(jobs))
+            assert len(seen) - len(executed) == len(jobs)
+            return [fn(*args, **kwargs) for fn, args, kwargs in jobs]
+
+    monkeypatch.setattr(parallel, "resolve_n_jobs", lambda n_jobs: 4)
+    monkeypatch.setattr(joblib, "Parallel", Pool)
+    assert parallel.run_parallel(evaluate, calls(), n_jobs=4, max_in_flight=3) == list(range(7))
+    assert windows == [3, 3, 1]
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_bad_submission_limits(limit):
+    """Reject invalid window sizes before consuming inputs."""
+    with pytest.raises(ValueError, match="max_in_flight"):
+        parallel.run_parallel(_double, (), n_jobs=1, max_in_flight=limit)

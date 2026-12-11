@@ -1,7 +1,7 @@
 import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-from processing.validators.endf_validator import EndfValidator
+from processing.validators.endf_validator import EndfValidator, make_endf_parser
 
 @pytest.fixture
 def dummy_file(tmp_path):
@@ -11,13 +11,13 @@ def dummy_file(tmp_path):
     return file
 
 
-@patch("processing.validators.endf_validator.EndfParserPy")
+@patch("processing.validators.endf_validator.make_endf_parser")
 def test_validator_accepts_valid_tape(mock_parser_class, dummy_file):
     """
     Test acceptance of valid ENDF-6 thermal scattering evaluation files.
 
     Verifies that EndfValidator.validate_sab_tape:
-    - Parses file structures using EndfParserPy without raising syntax exceptions.
+    - Parses file structures using the selected full parser without raising syntax exceptions.
     - Confirms the presence of File 7 (Thermal Scattering) and MT 4 (Inelastic).
     - Returns True for fully compliant evaluation files.
     """
@@ -36,7 +36,7 @@ def test_validator_accepts_valid_tape(mock_parser_class, dummy_file):
     assert validator.validate_sab_tape(str(dummy_file)) is True
 
 
-@patch("processing.validators.endf_validator.EndfParserPy")
+@patch("processing.validators.endf_validator.make_endf_parser")
 def test_validator_rejects_missing_mf7(mock_parser_class, dummy_file):
     """
     Test rejection of ENDF evaluations that omit thermal scattering data.
@@ -58,7 +58,7 @@ def test_validator_rejects_missing_mf7(mock_parser_class, dummy_file):
     assert validator.validate_sab_tape(str(dummy_file)) is False
 
 
-@patch("processing.validators.endf_validator.EndfParserPy")
+@patch("processing.validators.endf_validator.make_endf_parser")
 def test_validator_rejects_mf7_without_mt4(mock_parser_class, dummy_file):
     """Reject MF7 sections that lack the required inelastic MT4 subsection.
 
@@ -80,7 +80,7 @@ def test_validator_rejects_mf7_without_mt4(mock_parser_class, dummy_file):
     assert validator.validate_sab_tape(str(dummy_file)) is False
 
 
-@patch("processing.validators.endf_validator.EndfParserPy")
+@patch("processing.validators.endf_validator.make_endf_parser")
 def test_validator_handles_parsing_error(mock_parser_class, dummy_file):
     """
     Test fault tolerance when encountering corrupted or non-standard ENDF files.
@@ -127,3 +127,83 @@ def test_validator_handles_empty_file(tmp_path):
     empty_file.touch()
     
     assert validator.validate_sab_tape(str(empty_file)) is False
+
+
+def test_validator_reuses_compiled_parser_and_never_retries_bad_tape(monkeypatch, dummy_file):
+    """Use one strict parser across files and fail closed on parsing errors."""
+    import endf_parserpy
+
+    class CompiledParser:
+        def __init__(self, *, validate_control_records=False):
+            assert validate_control_records is True
+            self.parsefile = MagicMock(side_effect=[
+                {7: {4: {}}}, ValueError("corrupt record"), {7: {4: {}}},
+            ])
+
+    monkeypatch.setattr(endf_parserpy, "EndfParserCpp", CompiledParser, raising=False)
+    with patch.object(endf_parserpy, "EndfParserPy") as python:
+        validator = EndfValidator()
+        assert isinstance(validator.parser, CompiledParser)
+        assert validator.validate_sab_tape(str(dummy_file)) is True
+        assert validator.validate_sab_tape(str(dummy_file)) is False
+        assert validator.validate_sab_tape(str(dummy_file)) is True
+        assert validator.parser.parsefile.call_count == 3
+        python.assert_not_called()
+
+
+@pytest.fixture
+def tsl_tape(tmp_path):
+    """Write a complete small MF7/MT4 parser fixture, not a physical evaluation."""
+    from endf_parserpy import EndfParserPy
+
+    data = {
+        0: {0: {"MAT": 1, "MF": 0, "MT": 0, "TAPEDESCR": "Synthetic TSL parser fixture"}},
+        7: {4: {
+            "MAT": 31, "MF": 7, "MT": 4, "ZA": 6012., "AWR": 12.,
+            "LAT": 0, "LASYM": 0, "LLN": 0, "NI": 6, "NS": 0,
+            "B": {1: 1., 2: 2., 3: 12., 4: 5., 5: 0., 6: 1.},
+            "NB": 1, "beta_interp": {"NBT": [1], "INT": [2]},
+            "T0": 293.6, "beta": {1: 0.}, "LT": {1: 0},
+            "S_table": {1: {"NBT": [2], "INT": [2], "alpha": [.1, .2], "S": [1., .5]}},
+            "teff0_table": {"NBT": [1], "INT": [2], "Tint": [293.6], "Teff0": [300.]},
+        }},
+    }
+    path = tmp_path / "tsl.endf"
+    path.write_text("\n".join(EndfParserPy().write(data)) + "\n", encoding="ascii")
+    return path
+
+
+def test_validator_parses_real_records_and_preserves_input(tsl_tape, monkeypatch):
+    """The selected parser and explicit Python fallback accept a complete tape."""
+    import endf_parserpy
+
+    original = tsl_tape.read_bytes()
+    assert EndfValidator().validate_sab_tape(str(tsl_tape)) is True
+    monkeypatch.delattr(endf_parserpy, "EndfParserCpp", raising=False)
+    fallback = EndfValidator()
+    assert isinstance(fallback.parser, endf_parserpy.EndfParserPy)
+    assert fallback.validate_sab_tape(str(tsl_tape)) is True
+    assert tsl_tape.read_bytes() == original
+
+
+@pytest.mark.parametrize("replacement", [b" 987", b" 3"])
+def test_validator_rejects_bad_control_record_with_compiled_parser(tsl_tape, replacement, tmp_path):
+    """Reject invalid MAT/MF within actual MF7 data, not only its section head."""
+    parser = make_endf_parser()
+    if type(parser).__name__ != "EndfParserCpp":
+        pytest.skip("Compiled ENDF parser with control-record validation is unavailable.")
+
+    records = tsl_tape.read_bytes().splitlines(keepends=True)
+    data_index = next(i for i, line in enumerate(records) if line[70:75] == b" 7  4") + 2
+    line = records[data_index]
+    start = 66 if len(replacement) == 4 else 70
+    records[data_index] = line[:start] + replacement + line[start + len(replacement):]
+    corrupt = tmp_path / "bad_control.endf"
+    corrupt.write_bytes(b"".join(records))
+
+    validator = EndfValidator()
+    assert type(validator.parser).__name__ == "EndfParserCpp"
+    assert validator.validate_sab_tape(str(tsl_tape)) is True
+    assert validator.validate_sab_tape(str(corrupt)) is False
+    # Reuse after failure must not carry parser state into the next tape.
+    assert validator.validate_sab_tape(str(tsl_tape)) is True

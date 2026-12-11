@@ -64,7 +64,7 @@ def test_water_application_preserves_mti_and_sample_identity(monkeypatch, tmp_pa
 
     fake_parser.EndfParserPy = Parser
     monkeypatch.setitem(sys.modules, 'endf_parserpy', fake_parser)
-    monkeypatch.setattr(ace_workflow, '_executable', lambda command: Path('/bin/true'))
+    monkeypatch.setattr(ace_workflow, 'resolve_njoy_executable', lambda command: Path('/bin/true'))
     monkeypatch.setattr(ace_workflow, '_prepare_ensemble', lambda config, pdos: _Ensemble())
 
     from input_output import factory

@@ -60,6 +60,30 @@ def test_batch_preserves_reference_and_sample_numbering(tmp_path):
     assert all(path.endswith(f"{sample_id}_sab.endf") for sample_id, path in outputs.items())
 
 
+def test_solid_batch_prepares_template_once_per_batch(tmp_path):
+    """Keep the processor local to the batch while cleaning up every sample."""
+    template = tmp_path / "graphite.ncmat"
+    template.write_text("NCMAT", encoding="utf-8")
+    batch = NcrystalBatchOrchestrator(n_jobs=1)
+
+    with patch.object(ncrystal_batch, "NcrystalProcessor") as processor_cls, \
+         patch.object(ncrystal_batch, "EndfValidator") as validator_cls:
+        processor = processor_cls.return_value
+        processor.create_analysis_state.return_value = SimpleNamespace(filepath="transient.ncmat")
+        validator_cls.return_value.validate_sab_tape.return_value = True
+
+        for batch_count in (1, 2):
+            outputs = batch.generate_ensemble_sab_tapes(
+                ensemble=DummyEnsemble(2), output_dir=str(tmp_path / "endf"),
+                base_ncmat_file=str(template), temperature=293.6, atom_label="C",
+            )
+
+            assert list(outputs) == ["sample_000", "sample_001", "sample_002"]
+            assert processor_cls.call_count == batch_count
+            assert processor.create_analysis_state.call_count == 3 * batch_count
+            assert processor.cleanup_analysis_file.call_count == 3 * batch_count
+
+
 
 @pytest.mark.parametrize("include_reference", [True, False])
 def test_parallel_batch_preserves_identifiers(tmp_path, include_reference):

@@ -1,7 +1,42 @@
 import pytest
 from pathlib import Path
 from unittest.mock import patch
-from processing.core.config import AceGenerationConfig
+from processing.core.config import AceGenerationConfig, _make_ace_endf_parser
+
+
+def test_ace_parser_enables_control_record_validation(monkeypatch):
+    import endf_parserpy
+
+    class CompiledParser:
+        def __init__(self, *, validate_control_records=False):
+            self.validate_control_records = validate_control_records
+
+    monkeypatch.setattr(endf_parserpy, "EndfParserCpp", CompiledParser, raising=False)
+    parser = _make_ace_endf_parser()
+    assert isinstance(parser, CompiledParser)
+    assert parser.validate_control_records is True
+
+
+@pytest.mark.parametrize("reason", ["missing class", "missing keyword", "missing extension"])
+def test_ace_parser_falls_back_when_compiled_validation_is_unavailable(monkeypatch, reason):
+    import endf_parserpy
+
+    class LegacyParser:
+        def __init__(self):
+            pytest.fail("A parser without control-record validation must not be constructed")
+
+    class UnavailableParser:
+        def __init__(self, *, validate_control_records=False):
+            raise ImportError("Compiled extension unavailable")
+
+    if reason == "missing class":
+        monkeypatch.delattr(endf_parserpy, "EndfParserCpp", raising=False)
+    else:
+        compiled = LegacyParser if reason == "missing keyword" else UnavailableParser
+        monkeypatch.setattr(endf_parserpy, "EndfParserCpp", compiled, raising=False)
+    with patch.object(endf_parserpy, "EndfParserPy") as python:
+        assert _make_ace_endf_parser() is python.return_value
+        python.assert_called_once_with()
 
 
 def test_config_valid_initialization(tmp_path):
@@ -144,7 +179,7 @@ def _mock_parser(mock_parser, base, files, base_za=6012):
     Parameters
     ----------
     mock_parser : unittest.mock.MagicMock
-        Mocked ``EndfParserPy`` class.
+        Mocked ACE parser constructor.
     base : pathlib.Path
         Synthetic base ENDF evaluation path.
     files : dict
@@ -166,7 +201,7 @@ def _mock_parser(mock_parser, base, files, base_za=6012):
 @pytest.mark.parametrize("lthr,expected_ielas,expected_elas_mat", [
     (0, 0, 0), (1, 0, 238), (2, 1, 238), (3, 2, 238)
 ])
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_endf_factory_elastic_modes(
     mock_parser, tmp_path, lthr, expected_ielas, expected_elas_mat
 ):
@@ -188,7 +223,7 @@ def test_ace_endf_factory_elastic_modes(
     assert cfg.tol == 0.001
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_config_rejects_missing_mf7_mt4(mock_parser, tmp_path):
     """Every discovered ENDF must be a thermal-scattering tape with MF7/MT4."""
     base, source, files = _make_directory_inputs(tmp_path, number=1)
@@ -202,7 +237,7 @@ def test_ace_config_rejects_missing_mf7_mt4(mock_parser, tmp_path):
 
 
 @pytest.mark.parametrize("temperature", [0.0, -1.0, float("nan")])
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_config_rejects_invalid_temperature(mock_parser, tmp_path, temperature):
     """Reject nonphysical temperatures before parsing or generating ACE data."""
     base, _, files = _make_directory_inputs(tmp_path, number=1)
@@ -216,7 +251,7 @@ def test_ace_config_rejects_invalid_temperature(mock_parser, tmp_path, temperatu
 
 
 @pytest.mark.parametrize("natom", [1, 2, 4])
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_reads_principal_atom_multiplicity(mock_parser, tmp_path, natom):
     """Take THERMR NATOM from ENDF MF7/MT4 B(6), never from an element preset."""
     base, _source, files = _make_directory_inputs(tmp_path, number=2)
@@ -230,7 +265,7 @@ def test_ace_from_endf_reads_principal_atom_multiplicity(mock_parser, tmp_path, 
     assert config.za1 == 6012
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_requires_natom_in_tsl(mock_parser, tmp_path):
     """Never substitute a guessed atom count for missing ENDF B(6)."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)
@@ -242,7 +277,7 @@ def test_ace_from_endf_requires_natom_in_tsl(mock_parser, tmp_path):
         )
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_rejects_extra_analytical_atom_types(mock_parser, tmp_path):
     """Multi-species TSLs need additional moderator ZA inputs not in one base file."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)
@@ -254,7 +289,7 @@ def test_ace_from_endf_rejects_extra_analytical_atom_types(mock_parser, tmp_path
         )
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_rejects_inconsistent_natom(mock_parser, tmp_path):
     """A single ACE configuration cannot process tapes with different NATOM."""
     base, _source, files = _make_directory_inputs(tmp_path, number=2)
@@ -266,7 +301,7 @@ def test_ace_from_endf_rejects_inconsistent_natom(mock_parser, tmp_path):
         )
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_preserves_advanced_numeric_options(mock_parser, tmp_path):
     """Advanced numerical configuration must remain independent of ENDF metadata."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)
@@ -280,7 +315,7 @@ def test_ace_from_endf_preserves_advanced_numeric_options(mock_parser, tmp_path)
     )
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_requires_secondary_atom_count(mock_parser, tmp_path):
     """Never silently interpret an unknown ENDF atom-type count as NS=0."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)
@@ -299,7 +334,7 @@ def test_ace_graphite_factory_removed():
     assert not hasattr(AceGenerationConfig, "from_graphite_endf_files")
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_rejects_missing_base_header(mock_parser, tmp_path):
     """Missing MF1/MT451 data must not produce guessed base identifiers."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)
@@ -314,7 +349,7 @@ def test_ace_from_endf_rejects_missing_base_header(mock_parser, tmp_path):
         )
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_rejects_invalid_enumerated_identifiers(mock_parser, tmp_path):
     """Integer-valued positive ZA and MAT identifiers are mandatory."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)
@@ -329,7 +364,7 @@ def test_ace_from_endf_rejects_invalid_enumerated_identifiers(mock_parser, tmp_p
         )
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_wraps_parser_errors_with_file_context(mock_parser, tmp_path):
     """The ENDF parser failure must identify the affected input file."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)
@@ -344,7 +379,7 @@ def test_ace_from_endf_wraps_parser_errors_with_file_context(mock_parser, tmp_pa
 
 
 @pytest.mark.parametrize("field, invalid", [("emax", 0.0), ("nbin", 0), ("tol", float("nan"))])
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_rejects_invalid_advanced_options(mock_parser, tmp_path, field, invalid):
     """Validate optional processing controls before reading any ENDF file."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)
@@ -358,7 +393,7 @@ def test_ace_from_endf_rejects_invalid_advanced_options(mock_parser, tmp_path, f
     mock_parser.assert_not_called()
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_requires_nonempty_input_mapping(mock_parser, tmp_path):
     """The factory must reject empty sample batches before parsing."""
     base = tmp_path / "base.endf"
@@ -370,7 +405,7 @@ def test_ace_from_endf_requires_nonempty_input_mapping(mock_parser, tmp_path):
     mock_parser.assert_not_called()
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 def test_ace_from_endf_requires_nonempty_tsl_file(mock_parser, tmp_path):
     """An empty generated TSL tape cannot contribute metadata to an ACE batch."""
     base, _source, files = _make_directory_inputs(tmp_path, number=1)

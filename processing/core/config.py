@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Mapping
 import math
 
+from common.validation import require_finite_positive
+from processing.validators.endf_validator import make_endf_parser as _make_ace_endf_parser
+
 
 @dataclass
 class AceGenerationConfig:
@@ -148,7 +151,7 @@ class AceGenerationConfig:
 
         Parameters
         ----------
-        parser : EndfParserPy
+        parser : EndfParserPy or EndfParserCpp
             ENDF parser instance.
         path : pathlib.Path
             Path to the ENDF file.
@@ -183,7 +186,7 @@ class AceGenerationConfig:
 
         Parameters
         ----------
-        parser : EndfParserPy
+        parser : EndfParserPy or EndfParserCpp
             ENDF parser instance.
         base_path : pathlib.Path
             Path to the base neutron evaluation.
@@ -219,7 +222,7 @@ class AceGenerationConfig:
 
         Parameters
         ----------
-        parser : EndfParserPy
+        parser : EndfParserPy or EndfParserCpp
             ENDF parser instance.
         sample_id : str
             Identifier of the thermal-scattering sample.
@@ -308,7 +311,7 @@ class AceGenerationConfig:
 
         Parameters
         ----------
-        parser : EndfParserPy
+        parser : EndfParserPy or EndfParserCpp
             ENDF parser instance.
         tsl_endf_files : Mapping[str, str]
             Mapping of sample identifiers to TSL ENDF file paths.
@@ -363,14 +366,11 @@ class AceGenerationConfig:
         ValueError
             If an option is outside its supported range.
         """
-        if not math.isfinite(temperature) or temperature <= 0:
-            raise ValueError("ACE temperature must be a finite positive number in kelvin.")
-        if not math.isfinite(emax) or emax <= 0:
-            raise ValueError("ACE thermal upper energy must be finite and positive.")
+        require_finite_positive(temperature, message="ACE temperature must be a finite positive number in kelvin.")
+        require_finite_positive(emax, message="ACE thermal upper energy must be finite and positive.")
         if not isinstance(nbin, int) or nbin < 1:
             raise ValueError("ACE angular bin count must be a positive integer.")
-        if not math.isfinite(tol) or tol <= 0:
-            raise ValueError("ACE tolerance must be finite and positive.")
+        require_finite_positive(tol, message="ACE tolerance must be finite and positive.")
 
     @staticmethod
     def _resolve_inferred_reactions(lthr, mti, mte, allow_additional_scatterers):
@@ -463,8 +463,6 @@ class AceGenerationConfig:
             If the processing options or ENDF metadata are invalid, or
             the TSL samples cannot share one configuration.
         """
-        from endf_parserpy import EndfParserPy
-
         cls._validate_ace_options(temperature, emax, nbin, tol)
         if not tsl_endf_files:
             raise ValueError("No thermal-scattering ENDF files were supplied.")
@@ -473,7 +471,7 @@ class AceGenerationConfig:
         if not base_path.is_file() or base_path.stat().st_size == 0:
             raise FileNotFoundError(f"Base ENDF evaluation is missing or empty: {base_path}")
 
-        parser = EndfParserPy()
+        parser = _make_ace_endf_parser()
         base_za, base_mat = cls._read_base_metadata(parser, base_path)
         tsl_mat, natom, lthr = cls._read_shared_tsl_metadata(
             parser, tsl_endf_files,

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tara"
-version = "0.1.0"
+version = "1.1.17"
 description = "Thermal scattering law uncertainty Analysis using RAndom files"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -28,6 +28,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest"]
+plot = ["matplotlib"]
 liquids = [
     "ncrystal-plugin-Liquids @ git+https://github.com/dddijulio/ncrystal-plugin-Liquids.git",
 ]
@@ -40,9 +41,13 @@ markers = [
     "integration: marks tests as requiring external binaries or heavy file I/O",
 ]
 
+[tool.setuptools]
+py-modules = ["parallel_execution"]
+
 [tool.setuptools.packages.find]
 # Tells the build system to include these specific top-level domains
 include = [
+    "common*",
     "input_output*",
     "core*",
     "processing*",
@@ -52,3 +57,15 @@ include = [
 
 [project.scripts]
 tara-update-docs = "application.cli:update_docs"
+
+[tool.bumpversion]
+current_version = "1.1.17"
+commit = false
+tag = false
+push_tag = false
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
+search = '^version = "{current_version}"$'
+replace = 'version = "{new_version}"'
+regex = true

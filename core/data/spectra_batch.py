@@ -1,5 +1,5 @@
 """
-Internal matrix containers for batched TARA spectrum generation.
+Matrix containers for batched TARA spectrum generation and reconstruction.
 """
 
 from dataclasses import dataclass
@@ -121,10 +121,16 @@ class SpectrumBatch:
     energy_grid : numpy.ndarray
         Canonical batch energy grid with shape ``(n_energy,)`` in eV.
     density : numpy.ndarray
-        Generated density matrix with shape ``(n_samples, n_energy)``.
+        Density in inverse eV with shape ``(n_samples, n_energy)``.
     sample_lengths : numpy.ndarray
         Number of physical grid points used by each sample before right-side
         zero padding.
+
+    Notes
+    -----
+    A reconstructed row's physical coordinates and density are
+    ``energy_grid[:n]`` and ``density[i, :n]``, with ``n = sample_lengths[i]``.
+    The common grid can include extra capacity beyond every physical row.
     """
 
     # Shared grid and batch storage.

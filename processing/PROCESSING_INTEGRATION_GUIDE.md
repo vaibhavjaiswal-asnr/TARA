@@ -20,6 +20,9 @@ execution and transient resource management.
 
 `NjoyProcessor` owns NJOY subprocess execution and sandbox lifecycle. NJOY deck
 syntax belongs to `processing.deck_builders`.
+The shared executable resolver checks for an executable file before launch.
+`NjoyProcessor` uses the explicit setting first, then `TARA_NJOY_EXEC`, then
+`njoy` on `PATH`. Use the underlying executable path for shell aliases.
 
 ### NCrystal
 
@@ -101,6 +104,18 @@ can retain the signed table with `LASYM=1`. The compact representation
 needs its own physical checks against the captured kernel. Existing files
 require an explicit `liquid_options={"force": True}` to replace them.
 
+## Full ENDF validation
+
+Use `processing.validators.endf_validator.make_endf_parser()` when a caller
+needs the complete parsed ENDF mapping for its own downstream checks. The
+factory uses `EndfParserCpp(validate_control_records=True)` when supported,
+and otherwise selects `EndfParserPy` at construction. A parsing rejection is
+not retried through the fallback. `EndfValidator.validate_sab_tape()` reuses
+one parser per validator instance and still requires MF7/MT4 in a fully
+parsed tape; temperature validation remains a separate check. The ACE
+configuration factory uses the same parser selection. Validation checks file
+structure and required sections, not the physical accuracy of a scattering law.
+
 ## ACE handoff
 
 `AceGenerationConfig.from_endf` derives shared ACE settings from the base
@@ -117,3 +132,18 @@ and [ACE pipeline tests](../tests/test_processing/test_ace_pipeline.py).
 File validation and successful processing establish the software handoff.
 Comparisons with native kernels and transport checks establish the physical
 scope of an evaluation.
+
+### Bound backend concurrency
+
+Set `n_jobs` to cap active Python workers. Each worker may also launch a native
+NJOY or NCrystal subprocess. To bound queued sample inputs, supply
+`max_in_flight` to either batch orchestrator or the ACE pipeline. Application
+TOML accepts the same setting as `[execution].max_in_flight`. The limit caps
+the size of each group submitted to the shared executor. Pick the worker count
+using peak memory for the worker and its children. The window does not impose
+a byte limit, and smaller groups can lose throughput when runtimes vary.
+Results remain in input order.
+
+NJOY LEAPR workers reuse one parsed template while its file identity and
+timestamps match. The existing serializers create isolated sample-specific
+writer copies. Parsed template reuse applies to LEAPR deck preparation.
