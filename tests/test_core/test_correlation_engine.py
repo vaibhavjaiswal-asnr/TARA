@@ -162,8 +162,8 @@ def test_tara_config_rejects_noninteger_sample_counts(count):
         TaraConfig(max_energy_shift_mev=1.0, max_amplitude_shift_pct=5.0, n_samples=count)
 
 
-def test_tara_config_warns_for_zero_sample_preview():
+def test_tara_config_warns_when_stochastic_generation_is_disabled():
     """Keep zero samples available for preview generation."""
-    with pytest.warns(UserWarning, match="only valid for preview generation"):
+    with pytest.warns(UserWarning, match="Stochastic ensemble generation is disabled"):
         config = TaraConfig(max_energy_shift_mev=1.0, max_amplitude_shift_pct=0.0, n_samples=0)
     assert config.n_samples == 0

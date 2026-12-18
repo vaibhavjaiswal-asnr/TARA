@@ -23,7 +23,7 @@ class NCrystalEngine:
     mat : Any
         Loaded NCrystal material object.
     nuc_data : Any
-        NCrystal atom data for the target species.
+        Legacy NCrystal nuclear data, or None for optimized solid states.
     mass_amu : float
         Target mass in atomic mass units.
     energy_grid : np.ndarray
@@ -43,6 +43,8 @@ class NCrystalEngine:
         Native incoherent elastic scattering handle. Default is None.
     liquid_data : Any or None, optional
         Native liquid analysis state, when available. Default is None.
+    effective_temperature : float or None, optional
+        Native VDOS effective temperature for optimized solid thermodynamics.
 
     Notes
     -----
@@ -75,3 +77,4 @@ class NCrystalEngine:
 
     # Material state information
     liquid_data: Optional[Any] = None
+    effective_temperature: Optional[float] = None

@@ -323,3 +323,24 @@ def test_leapr_ni_increases_but_delta_does_not_change():
         atol=1e-12,
     )
     assert Template.temp_blocks[0]['ni'] == 8
+
+def test_native_discrete_reference_cache_is_exact_and_invalidated():
+    from input_output.leapr.discrete_export import _reference_reconstruction
+    from input_output.leapr.workflows import serialize_leapr_spectrum
+
+    source = LeaprFile.from_file(str(FIXTURE))
+    reference = PhononSpectra(prepare_full_vibrational_template(source, temperature=295.).pdos)
+    _reference_reconstruction.cache_clear()
+    first = serialize_leapr_spectrum(source, reference, temperature=295.)
+    assert _reference_reconstruction.cache_info().misses == 1
+    hits = _reference_reconstruction.cache_info().hits
+    assert serialize_leapr_spectrum(source, reference, temperature=295.) == first
+    assert _reference_reconstruction.cache_info().hits > hits
+    assert _reference_reconstruction.cache_info().misses == 1
+    native = next(b for b in source.temp_blocks if b["temp"] == 295.)
+    native["phonon_spectrum"][10] *= 1.01
+    changed = serialize_leapr_spectrum(source, reference, temperature=295.)
+    assert _reference_reconstruction.cache_info().misses == 2
+    _reference_reconstruction.cache_clear()
+    assert serialize_leapr_spectrum(source, reference, temperature=295.) == changed
+    _reference_reconstruction.cache_clear()

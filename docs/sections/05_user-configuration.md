@@ -92,5 +92,31 @@ vibrational bounds to zero for a translation-only run, or give at least one
 a positive value to sample both contributions. See
 [the translation sampling modes and a runnable TOML example](../sections/06_translation-sampling.md).
 
+## 5.7 Fixed vibrational references for solids
+
+For a vibrational-only solid in the NJOY ACE workflow, add these settings to
+the existing `[material]` table:
+
+```toml
+fixed_solid_reference = true
+reference_temperature_k = 296.0   # Selects an original LEAPR source card.
+temperature_k = 250.0             # Sets the calculation temperature.
+```
+
+Omit `reference_temperature_k` when all positive source cards describe the
+same physical spectrum and parameters. If they differ, specify a source card.
+The absolute label of a negative reuse card selects its preceding positive
+source block. Use the same reference and sampling settings to reuse sample
+identities and spectra across different calculation temperatures.
+
+In Python, call `prepare_full_vibrational_template` with
+`material_state="solid"` and the optional `reference_temperature_k` before
+sampling. Pass the original template and the same selector to
+`serialize_leapr_spectrum`, or to `generate_ensemble_sab_tapes` with
+`fixed_solid_reference=True`. The latter accepts any finite positive
+calculation temperature, subject to NJOY's native checks. The NJOY analyzer
+accepts the same `material_state` and `reference_temperature_k` as runner
+options. Existing configurations retain their temperature-selection rules.
+
 ---
 [← Return to Index](../index.md)

@@ -1,6 +1,10 @@
+from collections.abc import Sequence
+
 import numpy as np
-from numba import njit
+from numba import njit, prange
 from scipy.constants import physical_constants, hbar, m_u, eV, angstrom
+
+from common.validation import require_finite_nonnegative, require_finite_positive
 
 # ==============================================================================
 #  MODULE CONSTANTS
@@ -491,3 +495,383 @@ def calc_msd_numba(pdos: np.ndarray, E: np.ndarray, T: float, mass_amu: float = 
     
     # Apply the quantum mass-scaling factor
     return float((HBAR2_AMU_EV_ANGSTROM2 / mass_amu) * integral)
+
+
+# Moment and integral indices shared by weight preparation and result assembly.
+(
+    _M_MINUS_2, _M_MINUS_1, _M_1, _M_2, _LOG, _AREA,
+    _CV, _ENTROPY, _THERMAL_ENERGY, _MSD, _FREE, _TEFF,
+) = range(12)
+
+_PROPERTY_INTEGRALS = {
+    "zero_point_energy": (_M_1,),
+    "moment_-2": (_M_MINUS_2,),
+    "moment_-1": (_M_MINUS_1,),
+    "moment_1": (_M_1,),
+    "moment_2": (_M_2,),
+    "log_moment": (_LOG, _AREA),
+    "cv": (_CV,),
+    "entropy": (_ENTROPY,),
+    "internal_energy": (_THERMAL_ENERGY, _M_1),
+    "msd": (_MSD,),
+    "free_energy": (_FREE, _M_1),
+    "teff": (_TEFF,),
+}
+
+DEFAULT_THERMODYNAMIC_PROPERTIES = (
+    "zero_point_energy", "moment_-2", "moment_-1", "moment_1", "moment_2",
+    "log_moment", "cv", "entropy", "internal_energy", "msd",
+)
+
+
+@njit(cache=True)
+def _thermal_integrand(code, energy, beta, kt, exp_beta, temperature_k):
+    """Evaluate one temperature-dependent integrand at a grid point.
+
+    Parameters
+    ----------
+    code : int
+        Index of the thermal integral to evaluate.
+    energy : float
+        Energy in eV.
+    beta : float
+        Energy divided by kT, or infinity in the ground-state limit.
+    kt : float
+        Boltzmann constant times temperature in eV, or zero in the
+        ground-state limit.
+    exp_beta : float
+        Exponential of beta when needed by the scalar kernels.
+    temperature_k : float
+        Calculation temperature in kelvin.
+
+    Returns
+    -------
+    float
+        Energy-dependent multiplier of the density at this point.
+    """
+    if code == _MSD:
+        if energy < 1e-8:
+            # Preparation assigns any acoustic-limit contribution to the next bin.
+            return 0.0
+        if beta > 500.0:
+            return 0.5 / energy
+        return (1.0 / (exp_beta - 1.0) + 0.5) / energy
+    if code == _TEFF:
+        if beta < 1e-6:
+            return temperature_k
+        if beta > 500.0:
+            return 0.5 * energy / KB_EV
+        return energy * (1.0 / (exp_beta - 1.0) + 0.5) / KB_EV
+    if kt == 0.0 or beta > 500.0:
+        return 0.0
+    if code == _FREE:
+        return 0.0 if beta < 1e-9 else np.log(1.0 - np.exp(-beta))
+    if beta < 1e-6:
+        if code == _CV:
+            return 1.0
+        if code == _THERMAL_ENERGY:
+            return kt
+        return 0.0
+    denom = exp_beta - 1.0
+    if code == _CV:
+        return beta * beta * exp_beta / (denom * denom)
+    if code == _ENTROPY:
+        return beta / denom - np.log(1.0 - np.exp(-beta))
+    return energy * (1.0 / denom)
+
+
+@njit(cache=True)
+def _thermodynamic_integrands(energy_grid, terms, temperature_k):
+    """Tabulate the selected integrands with the scalar kernels' cutoffs.
+
+    Parameters
+    ----------
+    energy_grid : numpy.ndarray
+        Energy grid in eV, including any Debye continuation.
+    terms : numpy.ndarray
+        Integral indices in the order to evaluate.
+    temperature_k : float
+        Calculation temperature in kelvin.
+
+    Returns
+    -------
+    numpy.ndarray
+        Density multipliers with shape (n_energy, n_terms).
+    """
+    integrands = np.empty((len(energy_grid), len(terms)))
+    kt = KB_EV * temperature_k if temperature_k > 1e-6 else 0.0
+    thermal = kt > 0.0 and np.any(terms >= _CV)
+    for i, energy in enumerate(energy_grid):
+        beta = energy / kt if thermal else np.inf
+        exp_beta = np.exp(beta) if beta <= 500.0 else 0.0
+        for j, code in enumerate(terms):
+            if code == _M_MINUS_2:
+                value = 0.0 if energy < 1e-12 else energy ** -2
+            elif code == _M_MINUS_1:
+                value = 0.0 if energy < 1e-12 else energy ** -1
+            elif code == _M_1:
+                value = energy
+            elif code == _M_2:
+                value = energy * energy
+            elif code == _LOG:
+                value = np.log(energy) if energy > 1e-12 else 0.0
+            elif code == _AREA:
+                value = 1.0
+            else:
+                value = _thermal_integrand(code, energy, beta, kt, exp_beta, temperature_k)
+            integrands[i, j] = value
+    return integrands
+
+
+def _thermodynamic_weights(grid, terms, temperature_k):
+    """Prepare trapezoidal coefficients for all physical spectrum lengths.
+
+    Parameters
+    ----------
+    grid : numpy.ndarray
+        Shared physical energy coordinates in eV.
+    terms : tuple of int
+        Requested integral indices.
+    temperature_k : float
+        Calculation temperature in kelvin.
+
+    Returns
+    -------
+    weights, endpoints : tuple of numpy.ndarray
+        Per-point weights and weights for the last point of a physical row.
+        Both arrays have shape (n_energy, n_terms).
+    """
+    tail_basis, energy = _with_debye_tail(np.ones_like(grid), grid)
+    tail_size = energy.size - grid.size
+    integrands = _thermodynamic_integrands(energy, np.asarray(terms, dtype=np.int64), temperature_k)
+    half_steps = np.diff(energy) / 2.0
+    endpoints = np.zeros_like(integrands)
+    endpoints[1:] = integrands[1:] * half_steps[:, None]
+    if _LOG in terms:
+        # The logarithmic numerator starts at the first included bin.
+        endpoints[1:, terms.index(_LOG)] *= energy[:-1] > 1e-12
+    weights = endpoints.copy()
+    weights[:-1] += integrands[:-1] * half_steps[:, None]
+
+    if _MSD in terms and temperature_k > 1e-6:
+        # The low-energy limit reads the next bin only across this threshold.
+        next_bin = int(np.searchsorted(energy, 1e-8, side="right"))
+        if 0 < next_bin < energy.size and energy[next_bin - 1] < 1e-8:
+            previous_bin_width = half_steps[next_bin - 1]
+            if next_bin > 1:
+                previous_bin_width += half_steps[next_bin - 2]
+            correction = KB_EV * temperature_k * previous_bin_width / energy[next_bin] ** 2
+            column = terms.index(_MSD)
+            weights[next_bin, column] += correction
+            endpoints[next_bin, column] += correction
+
+    if tail_size:
+        # The continuation scales with the first tabulated density value.
+        weights[tail_size] += np.sum(weights[:tail_size] * tail_basis[:tail_size, None], axis=0)
+        return weights[tail_size:].copy(), endpoints[tail_size:].copy()
+    return weights, endpoints
+
+
+@njit(cache=True, parallel=True)
+def _integrate_thermodynamic_rows(density, lengths, weights, endpoints):
+    """Evaluate each row's physical support in one parallel pass.
+
+    Parameters
+    ----------
+    density : numpy.ndarray
+        VDOS rows in inverse eV on the shared energy grid.
+    lengths : numpy.ndarray
+        Number of physical points in each row.
+    weights, endpoints : numpy.ndarray
+        Interior and terminal trapezoidal weights for each integral.
+
+    Returns
+    -------
+    integrals, invalid_rows : tuple of numpy.ndarray
+        Integrals in sample order and a flag for each nonfinite physical row.
+    """
+    integrals = np.zeros((len(lengths), weights.shape[1]))
+    invalid_rows = np.zeros(len(lengths), dtype=np.bool_)
+    for row in prange(len(lengths)):
+        last = lengths[row] - 1
+        finite_row = True
+        for point in range(last):
+            value = density[row, point]
+            finite_row &= np.isfinite(value)
+            for col in range(weights.shape[1]):
+                integrals[row, col] += value * weights[point, col]
+        value = density[row, last]
+        invalid_rows[row] = not (finite_row and np.isfinite(value))
+        for col in range(weights.shape[1]):
+            integrals[row, col] += value * endpoints[last, col]
+    return integrals, invalid_rows
+
+
+class ThermodynamicBatchCalculator:
+    """Prepare thermodynamic integrals for repeated evaluation on one grid.
+
+    Parameters
+    ----------
+    energy_grid : array_like
+        Strictly increasing, finite, nonnegative energy coordinates in eV.
+    temperature_k : float
+        Finite nonnegative calculation temperature in kelvin.
+    mass_amu : float, optional
+        Finite positive atomic mass in amu, used for MSD.
+    properties : sequence of str or None, optional
+        Output column names in the desired order. None uses
+        DEFAULT_THERMODYNAMIC_PROPERTIES. Also accepts free_energy and teff.
+
+    Attributes
+    ----------
+    properties : tuple of str
+        Property names in output column order.
+
+    Notes
+    -----
+    Preparation owns the weights. Construct one calculator per grid,
+    temperature, mass and property selection and reuse it across batches.
+    """
+
+    def __init__(
+        self, energy_grid: np.ndarray, temperature_k: float, mass_amu: float = 1.0,
+        properties: Sequence[str] | None = None,
+    ) -> None:
+        grid = np.asarray(energy_grid)
+        if grid.dtype.kind not in "fiu":
+            raise ValueError("energy_grid must contain real numeric values.")
+        grid = grid.astype(np.float64, copy=False)
+        if (grid.ndim != 1 or grid.size < 2 or not np.isfinite(grid).all()
+                or grid[0] < 0.0 or not np.all(grid[1:] > grid[:-1])):
+            raise ValueError("energy_grid must contain at least two finite, increasing, nonnegative points.")
+        temperature_k = float(temperature_k)
+        mass_amu = float(mass_amu)
+        require_finite_nonnegative(temperature_k, name="temperature_k")
+        require_finite_positive(mass_amu, name="mass_amu")
+        if isinstance(properties, str):
+            raise ValueError("properties must be a sequence of names, such as ['cv'].")
+        self._properties = DEFAULT_THERMODYNAMIC_PROPERTIES if properties is None else tuple(properties)
+        for name in self._properties:
+            if not isinstance(name, str) or name not in _PROPERTY_INTEGRALS:
+                raise ValueError(f"Unknown thermodynamic property {name!r}.")
+        terms = tuple(dict.fromkeys(code for name in self._properties for code in _PROPERTY_INTEGRALS[name]))
+        self._columns = tuple(tuple(terms.index(code) for code in _PROPERTY_INTEGRALS[name])
+                              for name in self._properties)
+        self._temperature_k = temperature_k
+        self._mass_amu = mass_amu
+        self._weights, self._endpoints = _thermodynamic_weights(grid, terms, temperature_k)
+
+    @property
+    def properties(self) -> tuple[str, ...]:
+        """Return the property names in output column order."""
+        return self._properties
+
+    def evaluate(self, density_matrix: np.ndarray, sample_lengths: np.ndarray) -> np.ndarray:
+        """Calculate selected properties for the physical portion of each row.
+
+        Parameters
+        ----------
+        density_matrix : array_like
+            Real VDOS values in inverse eV, shaped (n_samples, n_energy).
+            Physical values must be finite. Padding is excluded.
+        sample_lengths : array_like of int
+            Physical point count per row, between two and n_energy inclusive.
+
+        Returns
+        -------
+        numpy.ndarray
+            Float64 matrix with rows in input order and columns in properties
+            order. Input density scale is preserved.
+        """
+        density = np.asarray(density_matrix)
+        lengths = np.asarray(sample_lengths)
+        if density.ndim != 2 or density.shape[1] != self._weights.shape[0]:
+            raise ValueError("density_matrix must be two-dimensional with one column per energy point.")
+        if density.dtype.kind not in "fiu":
+            raise ValueError("density_matrix must contain real numeric values.")
+        if lengths.shape != (density.shape[0],) or (lengths.size and lengths.dtype.kind not in "iu"):
+            raise ValueError("sample_lengths must contain one integer per density row.")
+        if not lengths.size:
+            return np.empty((0, len(self.properties)), dtype=np.float64)
+        if np.any(lengths < 2) or np.any(lengths > density.shape[1]):
+            raise ValueError("sample_lengths must be between two and the energy-grid length.")
+        if not self.properties:
+            return np.empty((len(lengths), 0), dtype=np.float64)
+        integrals, invalid_rows = _integrate_thermodynamic_rows(
+            density.astype(np.float64, copy=False), lengths.astype(np.int64, copy=False),
+            self._weights, self._endpoints,
+        )
+        if np.any(invalid_rows):
+            raise ValueError("density_matrix must be finite within each physical row.")
+        return self._assemble_results(integrals)
+
+    def _assemble_results(self, integrals: np.ndarray) -> np.ndarray:
+        """Convert the shared quadratures to the requested properties.
+
+        Parameters
+        ----------
+        integrals : numpy.ndarray
+            Linear integrals in sample order.
+
+        Returns
+        -------
+        numpy.ndarray
+            Thermodynamic values in the requested column order.
+        """
+        result = np.empty((len(integrals), len(self.properties)), dtype=np.float64)
+        for out_col, (name, columns) in enumerate(zip(self.properties, self._columns)):
+            values = integrals[:, columns[0]]
+            if name == "zero_point_energy":
+                values = 0.5 * values
+            elif name == "log_moment":
+                area = integrals[:, columns[1]]
+                nonzero = area != 0.0
+                values = np.exp(np.divide(values, area, out=np.zeros_like(area), where=nonzero))
+                values[~nonzero] = 0.0
+            elif name == "entropy":
+                values = KB_EV * values
+            elif name == "internal_energy":
+                values = 0.5 * integrals[:, columns[1]] + values
+            elif name == "free_energy":
+                kt = KB_EV * self._temperature_k
+                values = 0.5 * integrals[:, columns[1]] + kt * values
+            elif name == "msd":
+                values = (HBAR2_AMU_EV_ANGSTROM2 / self._mass_amu) * values
+            result[:, out_col] = values
+        return result
+
+
+def calculate_thermodynamic_batch(
+    energy_grid: np.ndarray, density_matrix: np.ndarray, sample_lengths: np.ndarray,
+    temperature_k: float, mass_amu: float = 1.0, properties: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Evaluate thermodynamic descriptors for VDOS arrays on one shared grid.
+
+    Parameters
+    ----------
+    energy_grid : array_like
+        Strictly increasing, finite, nonnegative energy coordinates in eV.
+    density_matrix : array_like
+        VDOS values in inverse eV, one row per spectrum.
+    sample_lengths : array_like of int
+        Number of physical points in each row, before any right-side padding.
+    temperature_k : float
+        Finite nonnegative calculation temperature in kelvin.
+    mass_amu : float, optional
+        Finite positive atomic mass in amu, used for MSD.
+    properties : sequence of str or None, optional
+        Output column names, or DEFAULT_THERMODYNAMIC_PROPERTIES by default.
+        The optional free_energy and teff columns follow the scalar kernels.
+
+    Returns
+    -------
+    numpy.ndarray
+        Float64 matrix with rows in input sample order and columns in requested
+        property order. Positive-origin grids use the Analyzer's Debye tail.
+
+    See Also
+    --------
+    ThermodynamicBatchCalculator : Reuse the weights across batches.
+    """
+    calculator = ThermodynamicBatchCalculator(energy_grid, temperature_k, mass_amu, properties)
+    return calculator.evaluate(density_matrix, sample_lengths)

@@ -2,23 +2,27 @@
 Backend-agnostic ensemble orchestrator and statistical aggregator.
 """
 
+from contextlib import nullcontext
+from dataclasses import fields, replace
+from itertools import batched
 import logging
 from typing import Any, Dict, List, Optional, Sequence, Union
 
-from parallel_execution import run_parallel
+from parallel_execution import resolve_n_jobs, run_parallel
 
 import numpy as np
 import pandas as pd
 from scipy.spatial.distance import pdist, squareform
 from sklearn.preprocessing import StandardScaler
 
+from common.validation import require_finite_array
 from core.data.input_pdos import PhononSpectra
 from core.data.material_ensemble import MaterialEnsemble
 from core.data.material_scattering import MaterialScatteringModel
 from core.data.spectra_ensemble import SpectraEnsemble
 
 from analyzer.core_interfaces import BaseParser, BaseRunner
-from analyzer.physics.data_models import PhysicsData
+from analyzer.physics.data_models import DifferentialData, EnsemblePhysicsData, PhysicsData
 
 
 # The reference spectrum is not a stochastic sample. A negative identifier is
@@ -33,6 +37,7 @@ def _isolated_worker(
     parser: BaseParser,
     runner_kwargs: Dict[str, Any],
     parser_kwargs: Dict[str, Any],
+    retain_differential: bool = True,
 ) -> PhysicsData:
     """
     Execute and parse one spectrum with guaranteed backend cleanup.
@@ -62,10 +67,23 @@ def _isolated_worker(
     runner_output = None
     try:
         runner_output = runner.execute(index, spectrum, **runner_kwargs)
-        return parser.parse(index, runner_output, **parser_kwargs)
+        result = parser.parse(index, runner_output, **parser_kwargs)
+        if not retain_differential:
+            return replace(result, diff=DifferentialData())
+        return result
     finally:
         if runner_output is not None:
             runner.cleanup(runner_output)
+
+
+def _isolated_block(samples, runner, parser, runner_kwargs, parser_kwargs, retain_raw):
+    """Evaluate a bounded block with backend-owned resource cleanup."""
+    with runner.analysis_block():
+        return [
+            _isolated_worker(index, spectrum, runner, parser, runner_kwargs,
+                             parser_kwargs, retain_raw)
+            for index, spectrum in samples
+        ]
 
 
 class EnsembleAnalyzer:
@@ -140,6 +158,8 @@ class EnsembleAnalyzer:
         # Sample_Index remains aligned with ensemble.pdos and sample_info.
         self.raw_results: List[PhysicsData] = []
         self.reference_result: Optional[PhysicsData] = None
+        self._aggregated_only = False
+        self._sample_metadata: dict[int, dict] = {}
 
         self.thermo_df: Optional[pd.DataFrame] = None
         self.xs_total_df: Optional[pd.DataFrame] = None
@@ -186,6 +206,10 @@ class EnsembleAnalyzer:
         runner_kwargs: Optional[Dict[str, Any]] = None,
         parser_kwargs: Optional[Dict[str, Any]] = None,
         compute_reference: bool = True,
+        *,
+        n_jobs: int | None = -1,
+        max_in_flight: int | None = None,
+        retain_raw: bool = True,
     ) -> None:
         """
         Execute backend calculations for the selected stochastic samples.
@@ -202,30 +226,73 @@ class EnsembleAnalyzer:
         compute_reference : bool, default=True
             If True and ``ensemble.reference`` is available, evaluate the
             baseline separately and store it in ``reference_result``.
+        n_jobs : int or None, optional
+            Worker limit when parallel=True. Sequential execution still uses one.
+        max_in_flight : int or None, optional
+            Maximum calls submitted in a scheduling window.
+        retain_raw : bool, optional
+            Keep individual PhysicsData by default. False keeps aggregate tables,
+            sample metadata, and the reference. Stochastic differential tables
+            are released in the worker, before serialization. Cached reduction
+            requires raw results because it recomputes the alignment grid.
 
         Notes
         -----
-        This method updates `raw_results`, `reference_result`, and the
-        available aggregate attributes in place. Stochastic rows retain
+        This method replaces the previous results and available aggregates. Stochastic rows retain
         their original ensemble indices. The reference is stored separately.
         """
         runner_kwargs = dict(runner_kwargs or {})
         parser_kwargs = parser_kwargs or {}
         # Resolve backend requirements once before dispatching samples to workers.
         if isinstance(self.runner, BaseRunner):
-            runner_kwargs = self.runner.prepare_analysis(runner_kwargs, parser_kwargs)
+            runner_kwargs = self.runner.prepare_analysis_for_parser(
+                runner_kwargs, parser_kwargs, self.parser,
+            )
 
-        self.raw_results = self._compute_stochastic_results(
-            parallel=parallel,
-            runner_kwargs=runner_kwargs,
-            parser_kwargs=parser_kwargs,
+        # The parent owns shared resources across dispatch and reference
+        # evaluation; no worker can outlive the batch context.
+        count = len(self.sample_indices) + int(
+            compute_reference and self.ensemble.reference is not None
         )
+        batch = (
+            self.runner.analysis_batch(runner_kwargs, self.parser, count)
+            if isinstance(self.runner, BaseRunner) else nullcontext(runner_kwargs)
+        )
+        with batch as runner_kwargs:
+            results = self._compute_stochastic_results(
+                n_jobs=n_jobs if parallel else 1,
+                max_in_flight=max_in_flight,
+                retain_raw=retain_raw,
+                runner_kwargs=runner_kwargs,
+                parser_kwargs=parser_kwargs,
+            )
 
-        self.reference_result = None
-        if compute_reference:
-            self.reference_result = self._compute_reference_result(runner_kwargs, parser_kwargs)
-
+            reference = (
+                self._compute_reference_result(runner_kwargs, parser_kwargs)
+                if compute_reference else None
+            )
+        self.reference_result = reference
+        self.raw_results = results
+        self._clear_aggregates()
         self._aggregate_dataframes()
+        self._aggregated_only = not retain_raw
+        self._sample_metadata = {}
+        if self._aggregated_only:
+            self._sample_metadata = {
+                result.sample_index: result.metadata
+                for result in results if result.metadata is not None
+            }
+            self.raw_results = []
+
+    def _clear_aggregates(self) -> None:
+        """Release aggregate tables from a previous successful evaluation."""
+        for field in fields(EnsemblePhysicsData):
+            if field.name == "metadata":
+                continue
+            for suffix in ("df", "dict"):
+                name = f"{field.name}_{suffix}"
+                if hasattr(self, name):
+                    setattr(self, name, None)
 
     def _compute_reference_result(
         self, runner_kwargs: Dict[str, Any], parser_kwargs: Dict[str, Any],
@@ -290,10 +357,8 @@ class EnsembleAnalyzer:
             raise ValueError(
                 "Kinematic result coordinates and values must have matching lengths."
             )
-        if not np.all(np.isfinite(coordinates)):
-            raise ValueError("Kinematic result coordinates must be finite.")
-        if not np.all(np.isfinite(values)):
-            raise ValueError("Kinematic result values must be finite.")
+        require_finite_array(coordinates, message="Kinematic result coordinates must be finite.")
+        require_finite_array(values, message="Kinematic result values must be finite.")
 
         prepared = pd.Series(values, index=pd.Index(coordinates))
         if not prepared.index.is_unique:
@@ -334,6 +399,10 @@ class EnsembleAnalyzer:
         if not series_by_sample:
             raise ValueError("At least one series is required for alignment.")
 
+        common_grid = EnsembleAnalyzer._try_stack_common_grid(series_by_sample)
+        if common_grid is not None:
+            return common_grid
+
         prepared_series = [
             (
                 int(sample_index),
@@ -349,6 +418,47 @@ class EnsembleAnalyzer:
         )
         canonical_index = canonical_series.index.copy()
         return EnsembleAnalyzer._stack_interpolated_series(prepared_series, canonical_index)
+
+    @staticmethod
+    def _try_stack_common_grid(
+        series_by_sample: Sequence[tuple[int, pd.Series]],
+    ) -> pd.DataFrame | None:
+        """Stack finite float64 series sharing one unique coordinate grid.
+
+        Return None for other representations or grids so the normal
+        conversion, duplicate averaging and interpolation still apply. Exact
+        coordinate matches retain the first grid's orientation and values at
+        its own nodes, without sorting or interpolating each realization.
+        """
+        first = series_by_sample[0][1]
+        if type(first) is not pd.Series or first.index.dtype != np.dtype(np.float64):
+            return None
+        grid = first.index.to_numpy(copy=False)
+        if not np.isfinite(grid).all() or not first.index.is_unique:
+            return None
+
+        indices = []
+        rows = []
+        for sample_index, series in series_by_sample:
+            # Restrict the shortcut to native float64 arrays. Other dtypes
+            # keep the established conversion and validation semantics.
+            if (type(series) is not pd.Series
+                    or series.index.dtype != np.dtype(np.float64)
+                    or series.dtype != np.dtype(np.float64)):
+                return None
+            if (series.index is not first.index
+                    and not np.array_equal(series.index.to_numpy(copy=False), grid)):
+                return None
+            indices.append(int(sample_index))
+            values = series.to_numpy(copy=False)
+            require_finite_array(values, message="Kinematic result values must be finite.")
+            rows.append(values)
+
+        return pd.DataFrame(
+            np.stack(rows),
+            index=pd.Index(indices, name="Sample_Index"),
+            columns=pd.Index(grid.copy()),
+        )
 
     @staticmethod
     def _stack_interpolated_series(
@@ -410,7 +520,9 @@ class EnsembleAnalyzer:
     def _compute_stochastic_results(
         self,
         *,
-        parallel: bool,
+        n_jobs: int | None,
+        max_in_flight: int | None,
+        retain_raw: bool,
         runner_kwargs: Dict[str, Any],
         parser_kwargs: Dict[str, Any],
     ) -> List[PhysicsData]:
@@ -418,8 +530,12 @@ class EnsembleAnalyzer:
 
         Parameters
         ----------
-        parallel : bool
-            Use the worker count selected by the parallel executor when True.
+        n_jobs : int or None
+            Requested worker count.
+        max_in_flight : int or None
+            Maximum jobs admitted in each submission window.
+        retain_raw : bool
+            Whether individual differential tables should leave the workers.
         runner_kwargs : dict
             Arguments for the backend runner.
         parser_kwargs : dict
@@ -430,14 +546,42 @@ class EnsembleAnalyzer:
         list of PhysicsData
             Results ordered by the original sample selection.
         """
+        # Do not reinterpret a user-specified sample submission window as a
+        # window of blocks. Keep independent calls for all other ensembles.
+        if (max_in_flight is None and type(self.ensemble) is SpectraEnsemble
+                and isinstance(self.runner, BaseRunner)):
+            block_size = self.runner.analysis_block_size(
+                runner_kwargs, parser_kwargs, self.parser,
+            )
+            if block_size > 1:
+                from joblib.parallel import get_active_backend
+                from joblib._parallel_backends import LokyBackend
+
+                # Native caches are process-global. Never share a cache block
+                # across Joblib threads or a custom execution backend.
+                if type(get_active_backend()[0]) is LokyBackend:
+                    workers = resolve_n_jobs(n_jobs)
+                    block_size = min(block_size, len(self.sample_indices) // workers)
+                    if block_size > 1:
+                        blocks = run_parallel(
+                            _isolated_block,
+                            (
+                                ((tuple((int(i), self.ensemble[int(i)]) for i in indices),
+                                  self.runner, self.parser, runner_kwargs, parser_kwargs,
+                                  retain_raw), {})
+                                for indices in batched(self.sample_indices, block_size)
+                            ),
+                            n_jobs=workers,
+                        )
+                        return [result for block in blocks for result in block]
         return run_parallel(
             _isolated_worker,
             (
                 ((int(index), self.ensemble[int(index)], self.runner,
-                  self.parser, runner_kwargs, parser_kwargs), {})
+                  self.parser, runner_kwargs, parser_kwargs, retain_raw), {})
                 for index in self.sample_indices
             ),
-            n_jobs=-1 if parallel else 1,
+            n_jobs=n_jobs, max_in_flight=max_in_flight,
         )
 
     def _aggregate_dataframes(self) -> None:
@@ -628,8 +772,6 @@ class EnsembleAnalyzer:
         Missing, empty, or unrecognized properties are reported through the
         logger and omitted from the result.
         """
-        from .physics.data_models import EnsemblePhysicsData
-
         ensemble_data = EnsemblePhysicsData(metadata=self._result_metadata())
         for key in keys:
             output = self._get_aggregated_output(key)
@@ -646,11 +788,12 @@ class EnsembleAnalyzer:
             Metadata indexed by stochastic sample plus a separate reference
             entry, or None if neither source has metadata.
         """
-        samples = {
+        samples = dict(self._sample_metadata)
+        samples.update({
             result.sample_index: result.metadata
             for result in self.raw_results
             if result.metadata is not None
-        }
+        })
         reference = None if self.reference_result is None else self.reference_result.metadata
         if samples or reference is not None:
             return {"samples": samples, "reference": reference}
@@ -714,7 +857,11 @@ class EnsembleAnalyzer:
         ValueError
             If indices are empty, repeated, out of range, not one-dimensional,
             or outside the current analyzer selection.
+        RuntimeError
+            If the latest computation discarded individual results.
         """
+        if self._aggregated_only:
+            raise RuntimeError("Cached reduction requires compute(retain_raw=True).")
         indices = self._validate_sample_indices(sample_indices)
 
         if not np.all(np.isin(indices, self.sample_indices)):

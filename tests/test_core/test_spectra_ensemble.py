@@ -197,3 +197,27 @@ def test_spectra_ensemble_rejects_incomplete_sampling_block_coverage():
             sampling_blocks=[block],
             reference=reference,
         )
+
+@pytest.mark.parametrize("index", [0, 1, -1])
+def test_ordered_sample_matches_constructor_exactly(index):
+    ensemble = _ensemble()
+    row = index % len(ensemble)
+    n = len(ensemble[row].energy_grid)
+    expected = PhononSpectra(pd.Series(ensemble.pdos.iloc[row, :n].to_numpy(),
+                                      index=ensemble.energy_grid[:n]))
+    actual = ensemble[index]
+    pd.testing.assert_series_equal(actual.pdos, expected.pdos, check_exact=True)
+    assert actual.density_values.tobytes() == expected.density_values.tobytes()
+    assert actual.original_starts_at_zero == expected.original_starts_at_zero
+    before = ensemble.pdos.copy(deep=True)
+    actual.pdos.iloc[1] = -1.
+    pd.testing.assert_frame_equal(ensemble.pdos, before)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -1.])
+def test_ordered_sample_still_validates_density(bad):
+    from core.data.input_pdos import PhononSpectraError
+    ensemble = _ensemble()
+    ensemble._density_matrix[0, 1] = bad
+    with pytest.raises(PhononSpectraError):
+        ensemble[0]

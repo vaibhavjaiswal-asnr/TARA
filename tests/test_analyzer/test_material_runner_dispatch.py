@@ -18,7 +18,10 @@ from input_output.leapr.material_adapter import material_model_from_leapr
 FIXTURES = Path(__file__).parents[1] / "fixtures"
 
 
-def test_njoy_material_ensemble_uses_sampled_decks_and_distinct_reference(tmp_path, monkeypatch):
+@pytest.mark.parametrize("selective", [False, True])
+def test_njoy_material_ensemble_uses_sampled_decks_and_distinct_reference(
+    tmp_path, monkeypatch, selective,
+):
     """Preserve translation coefficients in the real serializer before NJOY execution."""
     import sys
     from endf_parserpy import EndfParserPy
@@ -50,7 +53,8 @@ def test_njoy_material_ensemble_uses_sampled_decks_and_distinct_reference(tmp_pa
     def mock_parse(self, path, **kwargs):
         """Supply synthetic NJOY output while reading the real base evaluation."""
         if Path(path).name == "tape24":
-            return {7: {}}
+            assert kwargs == ({"include": ((7, 2),)} if selective else {})
+            return {7: {4: ["unused raw section"]}}
         if Path(path).name == "tape26":
             return {3: {221: {"xstable": {"E": [0.01, 0.1], "xs": [5.0, 2.0]}}}}
         return read_original(self, path, **kwargs)
@@ -62,7 +66,7 @@ def test_njoy_material_ensemble_uses_sampled_decks_and_distinct_reference(tmp_pa
         reference.principal.mass_ratio * physical_constants["neutron mass in u"][0],
     )
     analyzer = EnsembleAnalyzer(ensemble, runner, NjoyParser())
-    analyzer.compute(parallel=False, parser_kwargs={
+    analyzer.compute(parallel=False, runner_kwargs={"selective_endf": selective}, parser_kwargs={
         "energy_grid": np.array([0.01, 0.1]), "calc_thermodynamics": False,
     })
 
@@ -81,3 +85,10 @@ def test_njoy_material_ensemble_uses_sampled_decks_and_distinct_reference(tmp_pa
         assert block["twt"] == pytest.approx(expected.translation_weight, rel=1e-6)
         assert block["c"] == pytest.approx(expected.translation_parameter, rel=1e-6)
     np.testing.assert_array_equal(analyzer.reference_result.integ.xs_total, [5.0, 2.0])
+
+
+def test_selective_njoy_parsing_includes_kernel_for_ratios():
+    """Decode MF7/MT4 when it is needed by a derived observable."""
+    runner = NjoyRunner.__new__(NjoyRunner)
+    options = runner.prepare_analysis({"selective_endf": True}, {"calc_ratios": True})
+    assert options["_leapr_sections"] == ((7, 2), (7, 4))

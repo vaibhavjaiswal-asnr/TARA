@@ -142,3 +142,13 @@ with the selected VDOS sub-ensembles; diffusion-only uses one block.
 Test ownership: `tests/test_core/test_parameter_space_lhs.py`,
 `tests/test_core/test_lhs_vdos_integration.py`, and
 `tests/test_core/test_lhs_diffusion_integration.py`.
+
+### Deterministic vibrational replay
+
+Use `TaraSampler.reconstruct_sample()` or `TaraSampler.reconstruct_batch()`
+with a stored topology block. Stochastic replay uses the same matrix kernels
+and physical support normalization as ensemble generation. The explicit preview
+mode uses the historical scalar kernels and preserves original areas.
+`PhononSpectra.from_standardized()` restores the reference before replay.
+See the [reconstruction guide](../docs/sections/07_spectrum-reconstruction.md)
+for input layouts, examples and persistence requirements.

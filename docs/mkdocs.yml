@@ -9,6 +9,7 @@ nav:
   - 2. Amplitude Sampling: sections/amplitude-sampling.md
   - 3. Peak Position Sampling: sections/peak-position-sampling.md
   - 4. Amplitude and Peak Shifting: sections/amplitude-peak-shifting.md
+  - Deterministic Spectrum Reconstruction: sections/07_spectrum-reconstruction.md
   - User Configuration: sections/user-configuration.md
   - 5. Topological Filtering: sections/topological-filtering.md
   - Liquid Materials:

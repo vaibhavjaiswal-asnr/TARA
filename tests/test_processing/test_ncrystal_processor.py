@@ -121,6 +121,42 @@ def test_ncrystal_processor_create_and_cleanup_analysis_state(tmp_path):
     assert not state_path.exists()
 
 
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_prepare_sample_material_without_native_analysis(tmp_path, write_fails):
+    """Prepare identical backend inputs without loading any analysis state."""
+    processor = NcrystalProcessor(temp_dir=str(tmp_path))
+    processor.temperature = 300.0
+    processor._base_composer = MagicMock()
+    composer = processor._base_composer.clone.return_value
+
+    def write_material(filepath):
+        Path(filepath).write_text("dummy ncmat", encoding="utf-8")
+        if write_fails:
+            raise RuntimeError("write failed")
+
+    composer.write.side_effect = write_material
+    with patch("processing.backends.ncrystal_processor.NC.clearCaches") as clear, \
+         patch("processing.backends.ncrystal_processor.NC.load") as load, \
+         patch("processing.backends.ncrystal_processor.NuclearData") as nuclear:
+        if write_fails:
+            with pytest.raises(RuntimeError, match="write failed"):
+                processor.prepare_sample_material(7, _spectrum(), "C")
+            clear.assert_not_called()
+        else:
+            filepath, label, energy, density = processor.prepare_sample_material(7, _spectrum(), "C")
+            assert label == "C"
+            assert Path(filepath).read_text(encoding="utf-8") == "dummy ncmat"
+            expected_energy, expected_density = prepare_ncrystal_vdos(_spectrum())
+            np.testing.assert_array_equal(energy, expected_energy)
+            np.testing.assert_array_equal(density, expected_density)
+            clear.assert_called_once_with()
+            processor.cleanup_analysis_file(filepath)
+        load.assert_not_called()
+        nuclear.assert_not_called()
+
+    assert not list(tmp_path.glob("pdos_7_*.ncmat"))
+
+
 def test_ncrystal_processor_cleans_analysis_file_when_loading_fails(tmp_path):
     """Test transient NCMAT cleanup when NCrystal state loading raises."""
     base_composer = MagicMock()

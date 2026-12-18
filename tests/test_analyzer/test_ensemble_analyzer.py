@@ -222,6 +222,109 @@ def test_ensemble_analyzer_aligns_variable_and_duplicate_kinematic_grids():
     assert cosine.columns.is_unique
 
 
+def _legacy_alignment(series_by_sample):
+    """Use the general alignment path as the regression reference."""
+    prepared = [(int(i), EnsembleAnalyzer._prepare_series_for_alignment(series))
+                for i, series in series_by_sample]
+    canonical = max((series for _, series in prepared), key=lambda series: series.size)
+    return EnsembleAnalyzer._stack_interpolated_series(prepared, canonical.index.copy())
+
+
+@pytest.mark.parametrize("grid", [
+    [0.0, 0.1, 0.2], [0.2, 0.1, 0.0], [0.1, -0.0, 0.2], [0.1], [],
+])
+def test_common_grid_alignment_preserves_exact_values_and_axis(grid, monkeypatch):
+    """Stack exact common nodes without preparation or interpolation."""
+    values = np.arange(len(grid), dtype=np.float64)
+    if values.size:
+        values[0] = -0.0
+    index = pd.Index(grid, dtype=np.float64, name="native_coordinate")
+    series = [(7, pd.Series(values, index=index)),
+              (2, pd.Series(-values, index=index.copy(deep=True)))]
+    expected = _legacy_alignment(series)
+
+    def unexpected(*args):
+        pytest.fail("Exact float64 common-grid alignment should not prepare or interpolate")
+
+    monkeypatch.setattr(EnsembleAnalyzer, "_prepare_series_for_alignment", staticmethod(unexpected))
+    monkeypatch.setattr(EnsembleAnalyzer, "_interpolate_clean_series", staticmethod(unexpected))
+    result = EnsembleAnalyzer._align_series_collection(series)
+    pd.testing.assert_frame_equal(result, expected, check_exact=True)
+    assert result.to_numpy().tobytes() == expected.to_numpy().tobytes()
+    assert result.columns.to_numpy().tobytes() == expected.columns.to_numpy().tobytes()
+    assert result.index.tolist() == [7, 2]
+    assert result.index.name == "Sample_Index"
+    assert result.columns.name is None
+    if values.size:
+        assert not np.shares_memory(result.to_numpy(), series[0][1].to_numpy())
+
+
+@pytest.mark.parametrize("series", [
+    [(5, pd.Series([1., 2., 4.], index=[0., 0.1, 0.2])),
+     (1, pd.Series([5., 3.], index=[0.1, 0.2]))],
+    [(5, pd.Series([1., 2., 4.], index=[0., 0.1, 0.1])),
+     (1, pd.Series([5., 3., 1.], index=[0., 0.1, 0.1]))],
+    [(5, pd.Series([1., 2., 4.], index=[0., 0.1, 0.2])),
+     (1, pd.Series([5., 3., 1.], index=[0.2, 0.1, 0.]))],
+    [(5, pd.Series([1., 2.], index=[0., 0.1])),
+     (1, pd.Series([], dtype=float, index=pd.Index([], dtype=float)))],
+    [(5, pd.Series([1, 2], index=["0.0", "0.1"])),
+     (1, pd.Series([5., 3.], index=[0., 0.1]))],
+    [(5, pd.Series([1., 2.], index=[0., 0.1], dtype=np.float32)),
+     (1, pd.Series([5., 3.], index=[0., 0.1], dtype=np.float32))],
+])
+def test_noncommon_or_nonstandard_grids_preserve_general_alignment(series):
+    """Keep duplicate means, numeric conversion, reordering and zero support."""
+    assert EnsembleAnalyzer._try_stack_common_grid(series) is None
+    expected = _legacy_alignment(series)
+    actual = EnsembleAnalyzer._align_series_collection(series)
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    assert actual.to_numpy().tobytes() == expected.to_numpy().tobytes()
+
+
+@pytest.mark.parametrize("series, message", [
+    (pd.Series([1., np.nan], index=[0., 0.1]), "values must be finite"),
+    (pd.Series([1., np.inf], index=[0., 0.1]), "values must be finite"),
+    (pd.Series([1., 2.], index=[0., np.nan]), "coordinates must be finite"),
+    (pd.Series([1., 2.], index=[0., np.inf]), "coordinates must be finite"),
+    (pd.Series([1., 2.], index=["0.0", "invalid"]), "must be numeric"),
+])
+def test_alignment_still_rejects_invalid_coordinates_and_values(series, message):
+    """The shortcut must never hide invalid data from any sample."""
+    valid = pd.Series([1., 2.], index=[0., 0.1])
+    for collection in [[(3, series)], [(3, valid), (6, series)]]:
+        with pytest.raises(ValueError, match=message):
+            EnsembleAnalyzer._align_series_collection(collection)
+
+
+def test_compute_common_grid_aggregates_match_general_path(monkeypatch):
+    """Exercise the complete Analyzer handoff for both multi-energy forms."""
+    class CommonGridParser(MockParser):
+        def parse(self, sample_index, runner_output, **kwargs):
+            result = super().parse(sample_index, runner_output, **kwargs)
+            grid = np.array([0.3, 0.2, 0.1])
+            values = np.linspace(0.1, 0.3, grid.size) + sample_index
+            native = pd.Series(values, index=grid)
+            result.integ.scattering_kernel = {0.0253: native}
+            result.integ.angular_distribution = {0.0253: native * 2.0}
+            result.integ.cosine_distribution = pd.DataFrame([values], index=[0.0253], columns=grid)
+            result.integ.energy_distribution = pd.DataFrame([values * 2.0], index=[0.0253], columns=grid)
+            return result
+
+    keys = ["scattering_kernel", "angular_distribution", "cosine_distribution", "energy_distribution"]
+    common = EnsembleAnalyzer(_ensemble(), MockRunner(), CommonGridParser(), [3, 1, 0])
+    common.compute(parallel=False, retain_raw=False)
+    monkeypatch.setattr(EnsembleAnalyzer, "_try_stack_common_grid", staticmethod(lambda _: None))
+    general = EnsembleAnalyzer(_ensemble(), MockRunner(), CommonGridParser(), [3, 1, 0])
+    general.compute(parallel=False, retain_raw=False)
+    for key in keys:
+        actual = getattr(common.extract([key]), key)[0.0253]
+        expected = getattr(general.extract([key]), key)[0.0253]
+        pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+        assert actual.to_numpy().tobytes() == expected.to_numpy().tobytes()
+    assert common.reference_result.sample_index == general.reference_result.sample_index == -1
+
+
 def test_ensemble_analyzer_extract_returns_requested_aggregates_only():
     """
     Test extraction of stochastic aggregate state without mixing in the reference.
@@ -237,3 +340,54 @@ def test_ensemble_analyzer_extract_returns_requested_aggregates_only():
     assert data.scattering_kernel is not None
     assert data.xs_inelastic is None
     assert -1 not in data.xs_total.index
+
+
+def test_aggregate_only_preserves_outputs_and_metadata():
+    """Keep the original ordering, alignment, reference and sample metadata."""
+    from dataclasses import replace
+
+    class ParserWithDifferential(MockParser):
+        """Attach per-sample metadata and an individual differential table."""
+
+        def parse(self, sample_index, runner_output, **kwargs):
+            """Extend the regression fixture without changing its integral outputs."""
+            result = super().parse(sample_index, runner_output, **kwargs)
+            return replace(
+                result, diff=DifferentialData(sab=pd.DataFrame([[2.0]])),
+                metadata={"identity": sample_index},
+            )
+
+    ensemble = _ensemble()
+    full = EnsembleAnalyzer(ensemble, MockRunner(), ParserWithDifferential(), [3, 1, 0])
+    compact = EnsembleAnalyzer(ensemble, MockRunner(), ParserWithDifferential(), [3, 1, 0])
+    full.compute(parallel=False)
+    compact.compute(n_jobs=1, max_in_flight=2, retain_raw=False)
+
+    assert compact.raw_results == []
+    assert full.raw_results[0].diff.sab is not None
+    pd.testing.assert_frame_equal(compact.reference_result.diff.sab, full.reference_result.diff.sab)
+    pd.testing.assert_frame_equal(compact.xs_total_df, full.xs_total_df)
+    pd.testing.assert_frame_equal(compact.scattering_kernel_dict[0.0253],
+                                  full.scattering_kernel_dict[0.0253])
+    assert compact.extract(["thermo"]).metadata == full.extract(["thermo"]).metadata
+    with pytest.raises(RuntimeError, match="requires compute"):
+        compact.reduce([3])
+    compact.compute(parallel=False)
+    assert compact.reduce([3]).raw_results[0].sample_index == 3
+
+
+def test_worker_discards_differential_before_returning():
+    """Return a compact result without mutating the parser-owned object."""
+    from analyzer.ensemble_analyzer import _isolated_worker
+
+    spectrum = _ensemble().reference
+    runner = MockRunner()
+    parser = MockParser()
+    result = parser.parse(0, None)
+    result.diff.sab = pd.DataFrame([[2.0]])
+    parser.parse = lambda *args: result
+    compact = _isolated_worker(0, spectrum, runner, parser, {}, {}, False)
+    assert compact.diff.sab is None
+    assert compact.integ is result.integ
+    assert result.diff.sab is not None
+    assert runner.cleaned_indices == [0]

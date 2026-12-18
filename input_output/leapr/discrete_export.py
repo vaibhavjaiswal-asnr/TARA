@@ -1,11 +1,47 @@
 """Project a sampled full VDOS onto LEAPR's continuum and isolated modes."""
 
 from copy import deepcopy
+from functools import lru_cache
+import struct
 
 import numpy as np
 
 from input_output.leapr.exceptions import LeaprFormatError
 from input_output.leapr.vibrational import tabulate_vibrational_block
+
+
+@lru_cache(maxsize=1)
+def _reference_reconstruction(ni, nd, scalar_bytes, continuum, centers, weights, energy):
+    """Retain one immutable reference reconstruction per worker process.
+
+    Every value used by the physical reconstruction is present in the key,
+    including the exact supplied grid. Never cache sample-dependent moments
+    or mutable template/writer objects.
+    """
+    delta, tbeta, twt = struct.unpack("=ddd", scalar_bytes)
+    block = dict(ni=ni, nd=nd, delta=delta, tbeta=tbeta, twt=twt,
+                 phonon_spectrum=np.frombuffer(continuum, dtype=np.float64),
+                 oscillator_energies=np.frombuffer(centers, dtype=np.float64),
+                 oscillator_weights=np.frombuffer(weights, dtype=np.float64))
+    prepared = tabulate_vibrational_block(block, np.frombuffer(energy, dtype=np.float64))
+    return prepared["ni"], prepared["delta"], prepared["phonon_spectrum"].tobytes()
+
+
+def _prepare_reference_for_comparison(source, energy):
+    """Reuse only standard parsed blocks; retain the general path otherwise."""
+    fields = ("phonon_spectrum", "oscillator_energies", "oscillator_weights")
+    arrays = tuple(source.get(key) for key in fields)
+    if (type(source.get("ni")) is int and type(source.get("nd")) is int
+            and all(type(source.get(key)) is float for key in ("delta", "tbeta", "twt"))
+            and all(type(a) is np.ndarray and a.dtype == np.float64 and a.ndim == 1
+                    for a in (*arrays, energy))):
+        ni, delta, density = _reference_reconstruction(
+            source["ni"], source["nd"],
+            struct.pack("=ddd", source["delta"], source["tbeta"], source["twt"]),
+            *(a.tobytes() for a in arrays), energy.tobytes(),
+        )
+        return dict(ni=ni, delta=delta, phonon_spectrum=np.frombuffer(density, dtype=np.float64))
+    return tabulate_vibrational_block(source, energy)
 
 
 def _is_reconstructed_reference(source, spectrum, prepared):
@@ -30,7 +66,7 @@ def _is_reconstructed_reference(source, spectrum, prepared):
         if not np.allclose(np.diff(energy), energy[1], rtol=1e-8, atol=1e-12):
             return False
         try:
-            prepared = tabulate_vibrational_block(source, energy)
+            prepared = _prepare_reference_for_comparison(source, energy)
         except ValueError:
             return False
     grid = np.arange(prepared['ni']) * prepared['delta']

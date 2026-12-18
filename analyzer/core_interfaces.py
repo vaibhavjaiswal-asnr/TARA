@@ -2,6 +2,7 @@
 Abstract base interfaces for execution runners and data parsers.
 """
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import Any, Dict
 
 from core.data.input_pdos import PhononSpectra
@@ -34,6 +35,26 @@ class BaseRunner(ABC):
             Options to pass to each execution, including the reference.
         """
         return runner_kwargs
+
+    def prepare_analysis_for_parser(self, runner_kwargs: dict, parser_kwargs: dict,
+                                    parser: Any) -> dict:
+        """Resolve execution requirements with knowledge of the actual consumer.
+
+        The default preserves existing runner hooks and custom parsers.
+        """
+        return self.prepare_analysis(runner_kwargs, parser_kwargs)
+
+    def analysis_batch(self, runner_kwargs, parser, sample_count):
+        """Return a context for resources shared by the complete evaluation batch."""
+        return nullcontext(runner_kwargs)
+
+    def analysis_block_size(self, runner_kwargs, parser_kwargs, parser) -> int:
+        """Return the maximum sequential evaluations per isolated worker call."""
+        return 1
+
+    def analysis_block(self):
+        """Return a context manager for resources shared by one worker block."""
+        return nullcontext()
 
     @abstractmethod
     def execute(self, sample_index: int, spectrum: PhononSpectra | MaterialScatteringModel,

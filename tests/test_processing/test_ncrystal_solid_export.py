@@ -85,6 +85,36 @@ def test_existing_solid_template_still_works(mock_converter, tmp_path):
     mock_converter.assert_called_once()
 
 
+@pytest.mark.parametrize("expected_label", ["H", "D"])
+def test_converter_summary_checks_expected_element(tmp_path, expected_label):
+    """Reject missing target elements without changing legacy tape selection."""
+    material = tmp_path / "solid.ncmat"
+    material.write_text("NCMAT v7\n", encoding="utf-8")
+    output = tmp_path / "result.endf"
+
+    def convert(**kwargs):
+        (Path(kwargs["outdir"]) / "solid.endf").write_text("solid data", encoding="utf-8")
+        return {"files": [{"component": "H", "file": "solid.endf"}]}
+
+    with patch("processing.backends.ncrystal_processor.ncmat2endf.ncmat2endf",
+               side_effect=convert) as converter:
+        processor = NcrystalProcessor()
+        if expected_label == "H":
+            processor.generate_sab_tape(
+                str(material), 295.0, "solid", str(output),
+                expected_atom_label=expected_label,
+            )
+            assert output.read_text(encoding="utf-8") == "solid data"
+        else:
+            with pytest.raises(RuntimeError, match="NCrystal ENDF generation failed"):
+                processor.generate_sab_tape(
+                    str(material), 295.0, "solid", str(output),
+                    expected_atom_label=expected_label,
+                )
+            assert not output.exists()
+        converter.assert_called_once()
+
+
 # Ncrystal liquids native
 
 def test_solid_converter_refuses_liquid_plugin_fixture(tmp_path):

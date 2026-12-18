@@ -6,7 +6,6 @@ import sys
 import copy
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 from typing import Optional, Dict, Any
 
 from input_output.leapr.exceptions import LeaprFormatError
@@ -16,7 +15,10 @@ from core.physics.vibrational_spectrum import DEFAULT_OSCILLATOR_SIGMA_EV
 from input_output.spectrum_grid import resample_on_source_spacing
 from input_output.leapr.core import LeaprFile
 from input_output.leapr.writer import LeaprWriter
-from input_output.leapr.temperature import resolve_leapr_temperature, select_leapr_temperature_block
+from input_output.leapr.temperature import (
+    resolve_leapr_temperature, select_leapr_temperature_block,
+    resolve_solid_leapr_export, select_solid_leapr_reference,
+)
 from core.data.input_pdos import PhononSpectra
 from core.data.material_scattering import MaterialScatteringModel
 
@@ -35,6 +37,8 @@ def plot_spectrum(leapr_file: LeaprFile, save_path: Optional[str] = None) -> Non
     if leapr_file.first_positive_spectrum is None:
         print("No spectrum to plot.")
         return
+
+    import matplotlib.pyplot as plt
 
     spectrum = leapr_file.pdos
     plt.plot(spectrum.index, spectrum.values)
@@ -189,51 +193,6 @@ def _modify_writer_copy_inplace(writer_copy: LeaprFile, spectrum: np.ndarray) ->
 
 
 
-def _interpolate_and_normalize(
-    leapr_file: LeaprFile,
-    spectrum: PhononSpectra,
-    target_grid: np.ndarray | None = None,
-) -> np.ndarray:
-    """Map a TARA spectrum onto the selected LEAPR grid and normalize it.
-
-    Parameters
-    ----------
-    leapr_file : LeaprFile
-        Parsed LEAPR object providing the default target grid.
-    spectrum : PhononSpectra
-        Source phonon spectrum with energy coordinates in eV.
-    target_grid : numpy.ndarray or None, optional
-        Target energy grid in eV. Defaults to the grid of the first
-        positive-temperature block in ``leapr_file``.
-
-    Returns
-    -------
-    numpy.ndarray
-        Density in inverse eV on the target grid, normalized to unit
-        trapezoidal integral. Interpolation is linear with zero density
-        outside the source grid.
-
-    Raises
-    ------
-    LeaprFormatError
-        If the interpolated area is nonpositive or nonfinite.
-    """
-    target_grid = np.asarray(
-        leapr_file.first_positive_energy_grid if target_grid is None else target_grid,
-        dtype=np.float64,
-    )
-    interpolated = np.interp(
-        target_grid,
-        np.asarray(spectrum.energy_grid, dtype=np.float64),
-        np.asarray(spectrum.density_values, dtype=np.float64),
-        left=0.0, right=0.0,
-    )
-    area = np.trapezoid(interpolated, target_grid)
-    if not np.isfinite(area) or area <= 0.0:
-        raise LeaprFormatError('Interpolated phonon spectrum must have positive finite area.')
-    return interpolated / area
-
-
 def inject_leapr_spectrum(
     leapr_obj: LeaprFile,
     spectrum: PhononSpectra,
@@ -268,7 +227,10 @@ def inject_leapr_spectrum(
             return
 
 
-def _select_export_block(leapr_file, temperature, warn_on_temperature_reuse, preserve_temperature_parameters):
+def _select_export_block(
+    leapr_file, temperature, warn_on_temperature_reuse, preserve_temperature_parameters,
+    *, material_state=None, reference_temperature_k=None,
+):
     """Select the source block and the temperature to serialize.
 
     Parameters
@@ -281,17 +243,32 @@ def _select_export_block(leapr_file, temperature, warn_on_temperature_reuse, pre
         Warn if the legacy reuse rule selects the first spectrum.
     preserve_temperature_parameters : bool
         Require an exact source temperature even without discrete modes.
+    material_state : {"solid", "liquid"} or None, optional
+        Fixed-reference solid, exact-tabulated liquid, or legacy selection.
+    reference_temperature_k : float or None, optional
+        Source card label in kelvin for the fixed-solid pathway.
 
     Returns
     -------
     tuple of dict and float
         Source block and output temperature in kelvin.
     """
+    if material_state not in (None, "solid", "liquid"):
+        raise ValueError("material_state must be solid, liquid or None.")
+    if material_state == "solid":
+        if preserve_temperature_parameters:
+            raise ValueError("Fixed solid mode is incompatible with preserve_temperature_parameters.")
+        return resolve_solid_leapr_export(
+            leapr_file, temperature, reference_temperature_k=reference_temperature_k,
+        )
+    if reference_temperature_k is not None:
+        raise ValueError("reference_temperature_k is only supported in explicit solid mode.")
+
     has_source_modes = any(
         int(b.get('vibrational_source', b).get('nd', 0)) > 0
         for b in leapr_file.temp_blocks
     )
-    if preserve_temperature_parameters or has_source_modes:
+    if preserve_temperature_parameters or has_source_modes or material_state == "liquid":
         source_block, output_temperature = select_leapr_temperature_block(
             leapr_file, temperature,
         )
@@ -352,8 +329,8 @@ def _prepare_continuous_export_block(source_block, spectrum):
     return source_block
 
 
-def _prepare_export_grid(source_block, spectrum, output_spacing_ev):
-    """Resolve the LEAPR output grid and propagate any spacing override.
+def _resample_export_spectrum(source_block, spectrum, output_spacing_ev):
+    """Resample the continuous density on the LEAPR output grid.
 
     Parameters
     ----------
@@ -366,8 +343,8 @@ def _prepare_export_grid(source_block, spectrum, output_spacing_ev):
 
     Returns
     -------
-    tuple of dict and numpy.ndarray
-        Block metadata and target energy grid in eV.
+    tuple of dict, numpy.ndarray, numpy.ndarray
+        Block metadata, target energies in eV, and interpolated density.
 
     Raises
     ------
@@ -383,10 +360,10 @@ def _prepare_export_grid(source_block, spectrum, output_spacing_ev):
         last_index = max(1, int(np.ceil(upper / spacing - 1e-12)))
         target_grid = np.arange(last_index + 1, dtype=float) * spacing
         source_block = {**source_block, 'delta': spacing}
-    target_grid, _ = resample_on_source_spacing(
+    target_grid, interpolated = resample_on_source_spacing(
         target_grid, spectrum.energy_grid, spectrum.density_values,
     )
-    return source_block, target_grid
+    return source_block, target_grid, interpolated
 
 
 def prepare_leapr_spectrum(
@@ -398,6 +375,8 @@ def prepare_leapr_spectrum(
     preserve_temperature_parameters: bool = False,
     output_spacing_ev: float | None = None,
     export_full_spectra: bool = False,
+    material_state: str | None = None,
+    reference_temperature_k: float | None = None,
     **kwargs,
 ) -> LeaprFile:
     """Create a single-temperature writer copy containing one TARA spectrum.
@@ -409,13 +388,19 @@ def prepare_leapr_spectrum(
     spectrum : PhononSpectra
         Complete vibrational spectrum, including any originally discrete modes.
     temperature : float or None, optional
-        Requested temperature in kelvin, bounded by the original template.
+        Requested calculation temperature in kelvin. Explicit solid mode
+        accepts any finite positive value, independently of the source cards.
     warn_on_temperature_reuse : bool, optional
-        Emit a warning if the first template spectrum is reused at another temperature.
+        Emit a warning if the legacy policy reuses the first spectrum.
     preserve_temperature_parameters : bool, optional
-        Use exactly the tabulated source block (diffusion, weights, oscillators)
-        at ``temperature``. Mode-bearing inputs always require exact selection.
-        ND=0 solid inputs retain the original temperature-reuse policy.
+        Require the exact tabulated source block in the legacy pathway.
+        Incompatible with explicit solid mode.
+    material_state : {"solid", "liquid"} or None, optional
+        Solid selects a fixed reference; liquid requires exact temperature
+        matching. None preserves the existing export policy.
+    reference_temperature_k : float or None, optional
+        Solid-only source card selector, required for distinct source blocks.
+        This is not the requested calculation temperature.
     output_spacing_ev : float or None, optional
         Uniform spacing in eV for the exported LEAPR table. Defaults to
         the prepared grid. The input spectrum and its sampling grid are
@@ -440,6 +425,7 @@ def prepare_leapr_spectrum(
 
     source_block, output_temperature = _select_export_block(
         leapr_file, temperature, warn_on_temperature_reuse, preserve_temperature_parameters,
+        material_state=material_state, reference_temperature_k=reference_temperature_k,
     )
     native_block = source_block.get('vibrational_source', source_block)
     if not export_full_spectra and int(native_block.get('nd', 0)) > 0:
@@ -452,11 +438,15 @@ def prepare_leapr_spectrum(
             temperature=output_temperature,
         )
     source_block = _prepare_continuous_export_block(source_block, spectrum)
-    source_block, target_grid = _prepare_export_grid(source_block, spectrum, output_spacing_ev)
-    interpolated = _interpolate_and_normalize(leapr_file, spectrum, target_grid)
+    source_block, target_grid, interpolated = _resample_export_spectrum(
+        source_block, spectrum, output_spacing_ev,
+    )
+    area = np.trapezoid(interpolated, target_grid)
+    if not np.isfinite(area) or area <= 0.0:
+        raise LeaprFormatError('Interpolated phonon spectrum must have positive finite area.')
     first_pos_template = copy.deepcopy(source_block)
     return _create_first_writer_copy(
-        leapr_file, first_pos_template, interpolated, kwargs,
+        leapr_file, first_pos_template, interpolated / area, kwargs,
         temperature=output_temperature,
     )
 
@@ -589,6 +579,8 @@ def serialize_leapr_spectrum(
     preserve_temperature_parameters: bool = False,
     output_spacing_ev: float | None = None,
     export_full_spectra: bool = False,
+    material_state: str | None = None,
+    reference_temperature_k: float | None = None,
     **kwargs,
 ) -> str:
     """Serialize a template-derived, sample-specific LEAPR module in memory.
@@ -600,12 +592,17 @@ def serialize_leapr_spectrum(
     spectrum : PhononSpectra
         Complete vibrational spectrum, including any originally discrete modes.
     temperature : float or None, optional
-        Target LEAPR temperature in kelvin. Defaults to the source spectrum's
-        temperature when omitted.
+        Target calculation temperature in kelvin. Defaults to the selected source
+        card label when omitted. Explicit solid mode has no source range limit.
     warn_on_temperature_reuse : bool, optional
-        Warn when the temperature differs from the original source spectrum.
+        Warn when the legacy policy reuses the first source spectrum.
     preserve_temperature_parameters : bool, optional
-        Require an exact tabulated temperature and retain its source parameters.
+        Require an exact tabulated temperature in the legacy pathway.
+    material_state : {"solid", "liquid"} or None, optional
+        Select fixed-reference solid or exact-temperature liquid export.
+        None preserves the existing export policy.
+    reference_temperature_k : float or None, optional
+        Explicit solid source card selector, independent of calculation T.
     output_spacing_ev : float or None, optional
         Uniform spacing in eV for the exported LEAPR table. Defaults to
         the prepared grid. The input spectrum and its sampling grid are
@@ -625,7 +622,8 @@ def serialize_leapr_spectrum(
         leapr_file, spectrum, temperature=temperature,
         warn_on_temperature_reuse=warn_on_temperature_reuse,
         preserve_temperature_parameters=preserve_temperature_parameters,
-        output_spacing_ev=output_spacing_ev, export_full_spectra=export_full_spectra, **kwargs,
+        output_spacing_ev=output_spacing_ev, export_full_spectra=export_full_spectra,
+        material_state=material_state, reference_temperature_k=reference_temperature_k, **kwargs,
     )
     writer = LeaprWriter(writer_copy)
     return writer.to_string()
@@ -654,6 +652,8 @@ def write_multiple_spectra(leapr_file: LeaprFile,
                            directory: str = ".",
                            *,
                            temperature: Optional[float] = None,
+                           material_state: str | None = None,
+                           reference_temperature_k: float | None = None,
                            **kwargs) -> None:
     """Writes a series of LEAPR files, one per spectrum (row) in the DataFrame.
 
@@ -672,7 +672,11 @@ def write_multiple_spectra(leapr_file: LeaprFile,
     directory : str, optional
         The directory to write the new files into. Defaults to ".".
     temperature : float or None, optional
-        Requested output temperature, subject to the original template range.
+        Requested calculation temperature in kelvin.
+    material_state : {"solid", "liquid"} or None, optional
+        Fixed-reference solid, exact-tabulated liquid, or legacy selection.
+    reference_temperature_k : float or None, optional
+        Source card label in kelvin for the fixed-solid pathway.
     **kwargs : dict
         Optional keyword arguments passed to `get_writer_copy()`
         to modify the *base properties* of all output files.
@@ -687,7 +691,13 @@ def write_multiple_spectra(leapr_file: LeaprFile,
         print("Warning: Empty spectra_matrix provided. No files written.", file=sys.stderr)
         return
 
-    output_temperature = resolve_leapr_temperature(leapr_file, temperature)
+    if material_state is None and reference_temperature_k is None:
+        output_temperature = resolve_leapr_temperature(leapr_file, temperature)
+    else:
+        _, output_temperature = _select_export_block(
+            leapr_file, temperature, False, kwargs.get("preserve_temperature_parameters", False),
+            material_state=material_state, reference_temperature_k=reference_temperature_k,
+        )
 
     # Create the destination before writing independently named ensemble outputs.
     os.makedirs(directory, exist_ok=True)
@@ -705,22 +715,31 @@ def write_multiple_spectra(leapr_file: LeaprFile,
         spectrum = PhononSpectra(pd.Series(row.to_numpy(dtype=float), index=input_energy_axis))
         writer = prepare_leapr_spectrum(
             leapr_file, spectrum, temperature=output_temperature,
-            warn_on_temperature_reuse=False, **kwargs,
+            warn_on_temperature_reuse=False, material_state=material_state,
+            reference_temperature_k=reference_temperature_k, **kwargs,
         )
         out_path = os.path.join(directory, f"{output_base}{index + 1}.leapr")
         writer.write(out_path)
         print(f"Wrote spectrum {index + 1} -> {out_path}")
 
 
-def prepare_full_vibrational_template(leapr_file, *, temperature=None, energy_grid=None):
-    """Prepare one temperature and common grid before ensemble sampling.
+def prepare_full_vibrational_template(
+    leapr_file, *, temperature=None, energy_grid=None, material_state=None,
+    reference_temperature_k=None,
+):
+    """Prepare a selected vibrational reference and grid before sampling.
 
     Parameters
     ----------
     leapr_file : LeaprFile
         Original parsed input, retained unchanged as provenance.
     temperature : float or None
-        Exact tabulated temperature in kelvin; None selects the first block.
+        Exact tabulated temperature in kelvin for liquid and legacy modes.
+        None selects the first block. Use reference_temperature_k for solids.
+    material_state : {"solid", "liquid"} or None, optional
+        Solid selects a fixed reference; other modes retain exact selection.
+    reference_temperature_k : float or None, optional
+        Absolute source or reuse card label in kelvin for fixed solid mode.
     energy_grid : array_like or None
         Optional uniform full-spectrum grid in eV. For ND>0, choose its spacing
         through convergence studies and include margin for sampled shifts.
@@ -733,7 +752,16 @@ def prepare_full_vibrational_template(leapr_file, *, temperature=None, energy_gr
         so they can recover the native discrete modes during export.
         ``vibrational_source`` in its block retains the original components.
     """
-    block, selected = select_leapr_temperature_block(leapr_file, temperature)
+    if material_state not in (None, "solid", "liquid"):
+        raise ValueError("material_state must be solid, liquid or None.")
+    if material_state == "solid":
+        if temperature is not None:
+            raise ValueError("Use reference_temperature_k to select a solid sampling reference.")
+        block, selected = select_solid_leapr_reference(leapr_file, reference_temperature_k)
+    else:
+        if reference_temperature_k is not None:
+            raise ValueError("reference_temperature_k is only supported in explicit solid mode.")
+        block, selected = select_leapr_temperature_block(leapr_file, temperature)
     block = tabulate_vibrational_block(block, energy_grid)
     block['temp'] = selected
     return leapr_file.get_writer_copy(

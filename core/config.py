@@ -26,7 +26,7 @@ class VibrationSamplingConfig:
         Maximum relative amplitude change in percent.
     n_samples : int, optional
         Number of stochastic samples. The default of 0 allows a deterministic
-        preview.
+        preview or deterministic reconstruction.
     grid_partition_method : {"automatic", "manual"}, optional
         Method used to define vibrational energy domains. Default is
         "automatic".
@@ -94,7 +94,7 @@ class VibrationSamplingConfig:
         Warns
         -----
         UserWarning
-            If the zero sample count only permits preview generation.
+            If the zero sample count disables stochastic generation.
         """
         self._validate_experiment_design()
         self._validate_vibrational_bounds()
@@ -121,7 +121,7 @@ class VibrationSamplingConfig:
         if self.n_samples < 0:
             raise TaraConfigError("The sample ensemble size (n_samples) cannot be negative.")
         elif self.n_samples == 0:
-            warnings.warn("n_samples is set to 0. This configuration is only valid for preview generation.")
+            warnings.warn("n_samples is set to 0. Stochastic ensemble generation is disabled.")
 
     def _validate_vibrational_bounds(self) -> None:
         """Validate vibrational bounds and require an active perturbation.

@@ -144,24 +144,7 @@ def build_analysis_deck(
     """
     return "".join(
         (
-            build_moder_module(20, -21),
-            build_reconr_module(
-                -21,
-                -22,
-                label="Analyzer dynamic reconstruction",
-                # Use the shared free-format card writer while preserving this card’s terminator
-                # policy.
-                material_card=format_njoy_card(base_mat, 0, 0, terminated=False).strip(),
-            ),
-            build_broadr_module(
-                -21,
-                -22,
-                -23,
-                # Use the shared free-format card writer while preserving this card’s terminator
-                # policy.
-                material_card=format_njoy_card(base_mat, 1, 0, 0, 0, terminated=False).strip(),
-                temperature_card=f"{temperature}",
-            ),
+            build_analysis_neutron_prefix(base_mat, temperature),
             build_leapr_module(leapr_module_text),
             build_thermr_module(
                 24,
@@ -180,3 +163,27 @@ def build_analysis_deck(
             build_stop_card(),
         )
     )
+
+
+def build_analysis_neutron_prefix(base_mat: int, temperature: float) -> str:
+    """Compose the invariant neutron preprocessing through binary tape23."""
+    return "".join((
+        build_moder_module(20, -21),
+        build_reconr_module(
+            -21,
+            -22,
+            label="Analyzer dynamic reconstruction",
+            # Use the shared free-format card writer while preserving this card’s terminator
+            # policy.
+            material_card=format_njoy_card(base_mat, 0, 0, terminated=False).strip(),
+        ),
+        build_broadr_module(
+            -21,
+            -22,
+            -23,
+            # Use the shared free-format card writer while preserving this card’s terminator
+            # policy.
+            material_card=format_njoy_card(base_mat, 1, 0, 0, 0, terminated=False).strip(),
+            temperature_card=f"{temperature}",
+        ),
+    ))

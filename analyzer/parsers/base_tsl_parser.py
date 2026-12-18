@@ -65,23 +65,20 @@ class BaseTslParser(BaseParser, ABC):
         **kwargs : Any
             Additional options accepted by the current interface.
         """
-        # Normalize the representation once at the shared physics boundary; backend beta nodes
-        # are not repaired here.
-        canonical_sab = canonicalize_sab(sab_df)
-        diff.sab = canonical_sab
-
         flags = self._requested_outputs(kwargs)
         if not any(flags.values()):
+            diff.sab = canonicalize_sab(sab_df)
             return
 
-        ein_arr = np.atleast_1d(kwargs.get("ein_arr", [0.0253])).astype(float)
-
         dsf = Dsf(
-            sab=canonical_sab,
+            sab=sab_df,
             temperature=temp,
             mass_amu=mass_amu,
             theta=kwargs.get("theta"),
         )
+        # Dsf owns the canonical table used for both interpolation and output.
+        diff.sab = dsf.sab
+        ein_arr = np.atleast_1d(kwargs.get("ein_arr", [0.0253])).astype(float)
 
         results = dsf.evaluate_many(
             ein_arr,

@@ -18,7 +18,7 @@ class UniversalAcePipeline:
     them into final ACE libraries for Monte Carlo transport.
     """
 
-    def __init__(self, njoy_exec: str, n_jobs: int = -1):
+    def __init__(self, njoy_exec: str, n_jobs: int = -1, *, max_in_flight: int | None = None):
         """
         Parameters
         ----------
@@ -27,8 +27,11 @@ class UniversalAcePipeline:
         n_jobs : int
             Requested parallel workers. ``-1`` uses the shared HPC-aware
             worker policy with two reserved cores by default.
+        max_in_flight : int or None, optional
+            Maximum submitted ACE jobs in each scheduling window.
         """
-        self.orchestrator = NjoyBatchOrchestrator(njoy_exec=njoy_exec, n_jobs=n_jobs)
+        limits = {} if max_in_flight is None else {"max_in_flight": max_in_flight}
+        self.orchestrator = NjoyBatchOrchestrator(njoy_exec=njoy_exec, n_jobs=n_jobs, **limits)
 
     def run(
         self, 
@@ -38,6 +41,7 @@ class UniversalAcePipeline:
         *,
         save_xsdir: bool = True,
         save_njoy_input: bool = False,
+        reuse_neutron_preprocessing: bool = False,
     ) -> Dict[str, str]:
         """
         Executes the ACE generation pipeline across an ensemble of ENDF tapes.
@@ -55,8 +59,13 @@ class UniversalAcePipeline:
             Defaults to ``True``.
         save_njoy_input : bool, optional
             Save the shared NJOY deck as ``output_dir/njoy_ace.inp``.
+        reuse_neutron_preprocessing : bool, optional
+            Reuse invariant neutron tapes across this batch.
             Stage the base ENDF as ``tape20`` and each MF7 ENDF as ``tape70``
             to reuse it in a separate NJOY working directory.
+
+        reuse_neutron_preprocessing : bool, optional
+            Reuse invariant native neutron tapes for a multi-sample batch.
 
         Returns
         -------
@@ -82,6 +91,7 @@ class UniversalAcePipeline:
             config=config_dict,
             save_xsdir=save_xsdir,
             **({"save_njoy_input": True} if save_njoy_input else {}),
+            **({"reuse_neutron_preprocessing": True} if reuse_neutron_preprocessing else {}),
         )
 
         success_rate = (len(successful_aces) / len(sab_tapes)) * 100
@@ -102,6 +112,7 @@ class UniversalAcePipeline:
         output_dir: str | None = None,
         save_xsdir: bool = True,
         save_njoy_input: bool = False,
+        reuse_neutron_preprocessing: bool = False,
     ) -> Dict[str, str]:
         """Generate ACE libraries from compatible TSL ENDF files.
 
@@ -155,6 +166,7 @@ class UniversalAcePipeline:
             config=config,
             save_xsdir=save_xsdir,
             **({"save_njoy_input": True} if save_njoy_input else {}),
+            **({"reuse_neutron_preprocessing": True} if reuse_neutron_preprocessing else {}),
         )
 
         self._validate_complete_batch(sab_tapes, results)

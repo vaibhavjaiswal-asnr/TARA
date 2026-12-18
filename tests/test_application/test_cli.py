@@ -59,6 +59,28 @@ def test_validate_only_does_not_run_sampling(monkeypatch, tmp_path, capsys):
     assert 'Valid njoy' in capsys.readouterr().out
 
 
+def test_validate_only_reports_shell_alias_limitation(monkeypatch, tmp_path, capsys):
+    """Explain how to configure NJOY when PATH contains no executable.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Environment override fixture.
+    tmp_path : pathlib.Path
+        Empty temporary directory to use as PATH.
+    capsys : pytest.CaptureFixture
+        Capture fixture for CLI output.
+    """
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(SystemExit) as result:
+        cli.main(['ace', '--config', str(TEMPLATES / 'ace_njoy_solid.toml'),
+                  '--validate-only'])
+    assert result.value.code == 2
+    error = capsys.readouterr().err
+    assert "Shell aliases are unavailable to TARA" in error
+    assert "absolute path" in error
+
+
 @pytest.mark.parametrize('extra_args,expected_prominence', [([], 1.0),
     (['--automatic-partition-prominence-pct', '0.2'], 0.2)])
 def test_legacy_arguments_remain_backward_compatible(

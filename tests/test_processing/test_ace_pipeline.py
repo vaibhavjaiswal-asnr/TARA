@@ -3,7 +3,32 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 from processing.pipelines.ace_pipeline import UniversalAcePipeline
-from processing.core.config import AceGenerationConfig
+from processing.core.config import AceGenerationConfig, _make_ace_endf_parser
+
+
+def test_ace_preflight_rejects_bad_control_record_before_njoy(tmp_path):
+    """Reject corrupt MAT in MF3 even when ACE only reads the MF1 metadata."""
+    parser = _make_ace_endf_parser()
+    if type(parser).__name__ != "EndfParserCpp":
+        pytest.skip("Compiled ENDF parser with control-record validation is unavailable.")
+
+    fixture = Path(__file__).parents[1] / "fixtures" / "n_1-H-001g.jeff"
+    records = fixture.read_bytes().splitlines(keepends=True)
+    first = next(i for i, record in enumerate(records) if record[70:75] == b" 3  1")
+    line = records[first + 3]
+    records[first + 3] = line[:66] + b" 987" + line[70:]
+    base = tmp_path / "bad_base.endf"
+    base.write_bytes(b"".join(records))
+    tsl = tmp_path / "sample_000.endf"
+    tsl.write_text("A TSL tape must be present for preflight to start.")
+
+    with patch("processing.pipelines.ace_pipeline.NjoyBatchOrchestrator") as worker, \
+         patch("endf_parserpy.EndfParserPy") as python:
+        pipeline = UniversalAcePipeline(njoy_exec="njoy", n_jobs=1)
+        with pytest.raises(ValueError, match=r"Could not parse base neutron ENDF evaluation.*bad_base\.endf"):
+            pipeline.run_from_directory(tsl_directory=str(tsl), base_endf_path=str(base), temperature=293.6)
+        worker.return_value.process_ace_ensemble.assert_not_called()
+        python.assert_not_called()
 
 @pytest.fixture
 def dummy_config(tmp_path):
@@ -214,7 +239,7 @@ def _mock_parser(mock_parser, base, files, base_za=6012):
     Parameters
     ----------
     mock_parser : unittest.mock.MagicMock
-        Mocked ``EndfParserPy`` class.
+        Mocked ACE parser constructor.
     base : pathlib.Path
         Synthetic base ENDF evaluation path.
     files : dict
@@ -257,7 +282,7 @@ def _create_ace_files(sab_files, output_dir):
     return output_paths
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 @patch("processing.pipelines.ace_pipeline.NjoyBatchOrchestrator")
 def test_ace_directory_discovers_every_tsl_and_uses_one_config(
     mock_orchestrator_cls, mock_parser, tmp_path
@@ -290,7 +315,7 @@ def test_ace_directory_discovers_every_tsl_and_uses_one_config(
 
 
 @pytest.mark.parametrize("difference", ["mat", "lthr"])
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 @patch("processing.pipelines.ace_pipeline.NjoyBatchOrchestrator")
 def test_ace_directory_rejects_inconsistent_tsl_before_njoy(
     mock_orchestrator_cls, mock_parser, tmp_path, difference
@@ -311,7 +336,7 @@ def test_ace_directory_rejects_inconsistent_tsl_before_njoy(
     mock_orchestrator_cls.return_value.process_ace_ensemble.assert_not_called()
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 @patch("processing.pipelines.ace_pipeline.NjoyBatchOrchestrator")
 def test_ace_directory_accepts_noncarbon_monatomic_tsl(mock_orchestrator_cls, mock_parser, tmp_path):
     """Read monoatomic TSL metadata independently of nuclide identity."""
@@ -329,7 +354,7 @@ def test_ace_directory_accepts_noncarbon_monatomic_tsl(mock_orchestrator_cls, mo
     assert config["za1"] == 1001
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 @patch("processing.pipelines.ace_pipeline.NjoyBatchOrchestrator")
 def test_ace_directory_fails_if_njoy_omits_a_sample(
     mock_orchestrator_cls, mock_parser, tmp_path
@@ -348,7 +373,7 @@ def test_ace_directory_fails_if_njoy_omits_a_sample(
         )
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 @patch("processing.pipelines.ace_pipeline.NjoyBatchOrchestrator")
 def test_ace_directory_fails_on_missing_ace_file(
     mock_orchestrator_cls, mock_parser, tmp_path
@@ -366,7 +391,7 @@ def test_ace_directory_fails_on_missing_ace_file(
         )
 
 
-@patch("endf_parserpy.EndfParserPy")
+@patch("processing.core.config._make_ace_endf_parser")
 @patch("processing.pipelines.ace_pipeline.NjoyBatchOrchestrator")
 def test_ace_directory_accepts_single_file_and_output_override(
     mock_orchestrator_cls, mock_parser, tmp_path

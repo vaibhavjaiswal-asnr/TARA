@@ -10,6 +10,7 @@ from core.data.material_scattering import MaterialScatteringModel
 from processing.backends.ncrystal_processor import (
     MIN_NCRYSTAL_VDOS_ENERGY_EV,
     NcrystalProcessor,
+    SolidAnalysisOptions,
     prepare_ncrystal_vdos,
     reconstruct_debye_tail,
 )
@@ -88,8 +89,40 @@ class NCrystalRunner(BaseRunner):
         self.active_species = self.processor.active_species
         self.temp_dir = str(self.processor.temp_dir)
 
+    def prepare_analysis_for_parser(self, runner_kwargs, parser_kwargs, parser):
+        """Use the lean solid state only for its known built-in consumer."""
+        if not self.is_liquid and type(self) is NCrystalRunner:
+            from analyzer.parsers.ncrystal_parser import NCrystalParser
+
+            if type(parser) is NCrystalParser:
+                runner_kwargs = {"solid_analysis_mode": "selective", **runner_kwargs}
+        return self.prepare_analysis(runner_kwargs, parser_kwargs)
+
+    def analysis_block_size(self, runner_kwargs, parser_kwargs, parser) -> int:
+        """Allow bounded native reuse only for audited integral solid analysis."""
+        if self.is_liquid or type(self) is not NCrystalRunner:
+            return 1
+        from analyzer.parsers.ncrystal_parser import NCrystalParser
+
+        options = runner_kwargs.get("_solid_analysis_options")
+        if (type(parser) is not NCrystalParser or options is None
+                or not options.selective or not (options.total or options.inelastic)):
+            return 1
+        differential_flags = (
+            "calc_gn", "calc_sab", "calc_dsf", "calc_scattering_kernel",
+            "calc_angular_distribution", "calc_cosine_distribution",
+            "calc_energy_distribution", "calc_ratios",
+        )
+        if any(parser_kwargs.get(flag, False) for flag in differential_flags):
+            return 1
+        return 4 if self.processor.supports_analysis_cache(runner_kwargs.get("atom_label")) else 1
+
+    def analysis_block(self):
+        """Delegate the native cache lifetime to the Processing owner."""
+        return self.processor.analysis_cache_block()
+
     def prepare_analysis(self, runner_kwargs, parser_kwargs):
-        """Resolve kernel capture needs before the worker processes start.
+        """Resolve solid native handles or liquid capture before dispatch.
 
         Parameters
         ----------
@@ -104,7 +137,22 @@ class NCrystalRunner(BaseRunner):
             Execution options including capture mode for liquid inputs.
         """
         if not self.is_liquid:
-            return runner_kwargs
+            mode = runner_kwargs.get("solid_analysis_mode", "legacy")
+            if mode not in ("legacy", "direct", "selective"):
+                raise ValueError("solid_analysis_mode must be legacy, direct or selective.")
+            options = dict(runner_kwargs)
+            if mode == "legacy":
+                options.pop("_solid_analysis_options", None)
+                return options
+            options["_solid_analysis_options"] = SolidAnalysisOptions(
+                selective=mode == "selective",
+                thermodynamics=parser_kwargs.get("calc_thermodynamics", True),
+                total=parser_kwargs.get("calc_xs_total", True),
+                inelastic=parser_kwargs.get("calc_xs_inelastic", True),
+                elastic=parser_kwargs.get("calc_xs_elastic", True),
+                absorption=parser_kwargs.get("calc_xs_absorption", False),
+            )
+            return options
         kernel_flags = (
             "calc_sab", "calc_dsf", "calc_scattering_kernel", "calc_angular_distribution",
             "calc_cosine_distribution", "calc_energy_distribution", "calc_ratios",
@@ -218,11 +266,15 @@ class _NCrystalVibrationRunner:
 
         # Ask Processing to prepare the transient material before constructing the in-memory
         # Analyzer state.
+        options = {}
+        if "_solid_analysis_options" in kwargs:
+            options["analysis_options"] = kwargs["_solid_analysis_options"]
         state = self.processor.create_analysis_state(
             sample_index=sample_index,
             spectrum=spectrum,
             atom_label=kwargs.get("atom_label"),
             load_scattering_components=True,
+            **options,
         )
 
         return NCrystalEngine(
@@ -239,6 +291,7 @@ class _NCrystalVibrationRunner:
             scatter_inelastic=state.scatter_inelastic,
             scatter_coherent_elastic=state.scatter_coherent_elastic,
             scatter_incoherent_elastic=state.scatter_incoherent_elastic,
+            effective_temperature=state.effective_temperature,
         )
 
 

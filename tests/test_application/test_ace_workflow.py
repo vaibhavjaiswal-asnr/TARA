@@ -95,9 +95,14 @@ def fake_pipeline(monkeypatch, tmp_path):
     return calls
 
 
-def test_njoy_end_to_end_handoff_and_provenance(monkeypatch, tmp_path, fake_pipeline):
-    """CLI route passes temperature, IDs, and ACER controls to the right APIs."""
+@pytest.mark.parametrize("window", [None, 4])
+def test_njoy_end_to_end_handoff_and_provenance(monkeypatch, tmp_path, fake_pipeline, window):
+    """CLI route passes temperature, IDs and execution limits to both stages."""
     config = _config(tmp_path)
+    if window is not None:
+        text = config.file_path.read_text().replace("[execution]", f"[execution]\nmax_in_flight = {window}")
+        config.file_path.write_text(text)
+        config = load_ace_config(config.file_path)
     calls = fake_pipeline
 
     class Orchestrator:
@@ -113,6 +118,8 @@ def test_njoy_end_to_end_handoff_and_provenance(monkeypatch, tmp_path, fake_pipe
     result = ace_workflow.run_ace_workflow(config)
     assert set(result) == {f'sample_{i:03d}' for i in range(4)}
     assert next(x for x in calls if x[0] == 'njoy_tapes')[1]['temperature'] == 296.0
+    assert next(x for x in calls if x[0] == 'njoy_init')[1].get('max_in_flight') == window
+    assert next(x for x in calls if x[0] == 'pipeline_init')[1].get('max_in_flight') == window
     options = next(x for x in calls if x[0] == 'ace_config')[1]
     assert options['temperature'] == 296.0
     assert options['nbin'] == 16

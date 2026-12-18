@@ -101,7 +101,12 @@ class NCrystalParser(BaseTslParser):
 
         pdos, energy = _with_debye_tail(engine.pdos, engine.energy_grid)
         atom_info = engine.mat.info.findAtomInfo(engine.target_lbl)
-        teff = engine.nuc_data.elements[engine.target_lbl].teff[0]
+        if engine.nuc_data is not None:
+            teff = engine.nuc_data.elements[engine.target_lbl].teff[0]
+        elif engine.effective_temperature is not None:
+            teff = engine.effective_temperature
+        else:
+            raise ValueError("NCrystal analysis state lacks effective temperature.")
         return teff, getattr(atom_info, 'msd', 0.0), pdos, energy
 
     @staticmethod

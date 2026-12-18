@@ -1,7 +1,6 @@
 """Ncrystal batch regression tests."""
 
 
-from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
 from processing.orchestrators import ncrystal_batch
@@ -58,6 +57,31 @@ def test_batch_preserves_reference_and_sample_numbering(tmp_path):
     assert seen[0] == ("sample_000", "unperturbed")
     assert seen[1] == ("sample_001", "stochastic_0")
     assert all(path.endswith(f"{sample_id}_sab.endf") for sample_id, path in outputs.items())
+
+
+def test_solid_batch_prepares_template_once_per_batch(tmp_path):
+    """Keep the processor local to the batch while cleaning up every sample."""
+    template = tmp_path / "graphite.ncmat"
+    template.write_text("NCMAT", encoding="utf-8")
+    batch = NcrystalBatchOrchestrator(n_jobs=1)
+
+    with patch.object(ncrystal_batch, "NcrystalProcessor") as processor_cls, \
+         patch.object(ncrystal_batch, "EndfValidator") as validator_cls:
+        processor = processor_cls.return_value
+        processor.prepare_sample_material.return_value = ("transient.ncmat", "C", None, None)
+        validator_cls.return_value.validate_sab_tape.return_value = True
+
+        for batch_count in (1, 2):
+            outputs = batch.generate_ensemble_sab_tapes(
+                ensemble=DummyEnsemble(2), output_dir=str(tmp_path / "endf"),
+                base_ncmat_file=str(template), temperature=293.6, atom_label="C",
+            )
+
+            assert list(outputs) == ["sample_000", "sample_001", "sample_002"]
+            assert processor_cls.call_count == batch_count
+            assert processor.prepare_sample_material.call_count == 3 * batch_count
+            processor.create_analysis_state.assert_not_called()
+            assert processor.cleanup_analysis_file.call_count == 3 * batch_count
 
 
 
@@ -119,11 +143,11 @@ def test_batch_reports_failures_without_silent_omission(tmp_path, include_refere
 
 
 def test_worker_validates_and_always_cleans_temporary_ncmat(tmp_path):
-    state = SimpleNamespace(filepath=str(tmp_path / "temporary.ncmat"))
+    filepath = str(tmp_path / "temporary.ncmat")
     with patch("processing.orchestrators.ncrystal_batch.NcrystalProcessor") as processor_cls, \
          patch("processing.orchestrators.ncrystal_batch.EndfValidator") as validator_cls:
         processor = processor_cls.return_value
-        processor.create_analysis_state.return_value = state
+        processor.prepare_sample_material.return_value = (filepath, "C", None, None)
         validator_cls.return_value.validate_sab_tape.return_value = True
         result = NcrystalBatchOrchestrator._generate_tape_from_template(
             sample_id="sample_000", sample_index=0, spectrum="spectrum",
@@ -132,18 +156,29 @@ def test_worker_validates_and_always_cleans_temporary_ncmat(tmp_path):
             atom_label="C", elastic_mode="mixed",
         )
         assert result[0] == "sample_000" and result[2] is None
-        processor.generate_sab_tape.assert_called_once()
-        processor.cleanup_analysis_file.assert_called_once_with(filepath=state.filepath)
+        processor.create_analysis_state.assert_not_called()
+        processor.generate_sab_tape.assert_called_once_with(
+            ncmat_filepath=filepath,
+            temperature=293.6,
+            material_name="tara_sample_000",
+            output_endf_path=str(tmp_path / "sample_000_sab.endf"),
+            elastic_mode="mixed",
+            expected_atom_label="C",
+        )
+        processor.cleanup_analysis_file.assert_called_once_with(filepath=filepath)
 
 
-def test_worker_rejects_invalid_endf_and_removes_output(tmp_path):
+@pytest.mark.parametrize("conversion_fails", [False, True])
+def test_worker_rejects_invalid_endf_and_removes_output(tmp_path, conversion_fails):
     output = tmp_path / "sample_000_sab.endf"
     output.write_text("invalid", encoding="utf-8")
-    state = SimpleNamespace(filepath=str(tmp_path / "temporary.ncmat"))
+    filepath = str(tmp_path / "temporary.ncmat")
     with patch("processing.orchestrators.ncrystal_batch.NcrystalProcessor") as processor_cls, \
          patch("processing.orchestrators.ncrystal_batch.EndfValidator") as validator_cls:
-        processor_cls.return_value.create_analysis_state.return_value = state
+        processor_cls.return_value.prepare_sample_material.return_value = (filepath, "C", None, None)
         validator_cls.return_value.validate_sab_tape.return_value = False
+        if conversion_fails:
+            processor_cls.return_value.generate_sab_tape.side_effect = RuntimeError("conversion failed")
         result = NcrystalBatchOrchestrator._generate_tape_from_template(
             sample_id="sample_000", sample_index=0, spectrum="spectrum",
             output_path=str(output), base_ncmat_file="graphite.ncmat",
@@ -151,7 +186,8 @@ def test_worker_rejects_invalid_endf_and_removes_output(tmp_path):
         )
     assert result[1] is None
     assert not output.exists()
-    processor_cls.return_value.cleanup_analysis_file.assert_called_once_with(filepath=state.filepath)
+    processor_cls.return_value.create_analysis_state.assert_not_called()
+    processor_cls.return_value.cleanup_analysis_file.assert_called_once_with(filepath=filepath)
 
 
 def test_batch_requires_reference(tmp_path):

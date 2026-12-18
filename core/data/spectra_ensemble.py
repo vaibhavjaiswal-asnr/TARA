@@ -743,6 +743,13 @@ class SpectraEnsemble:
         """
         normalized_index = self._normalize_index(index)
         n_points = int(self._sample_lengths[normalized_index])
+        if self._auto_normalize_samples and self._energy_grid[0] == 0.0:
+            return PhononSpectra._from_ordered_sample(
+                self._energy_grid[:n_points],
+                self._density_matrix[normalized_index, :n_points],
+            )
+        # Positive-origin and preview inputs retain constructor behavior,
+        # including Debye extrapolation and the unnormalized-preview warning.
         series = pd.Series(
             self._density_matrix[normalized_index, :n_points].copy(),
             index=self._energy_grid[:n_points].copy(),

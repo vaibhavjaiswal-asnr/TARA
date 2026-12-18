@@ -8,39 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import tempfile
 from typing import Any
 
+from common.validation import require_existing_file
 from application.configuration import AceApplicationConfig, ApplicationConfigError
-
-
-def _executable(name: str) -> Path:
-    """Resolve an NJOY executable by explicit path or by executable name.
-
-    Parameters
-    ----------
-    name : str
-        Name or path of the required NJOY executable.
-
-    Returns
-    -------
-    Path
-        Resolved executable path.
-    """
-    candidate = Path(name).expanduser()
-    if candidate.is_absolute() or candidate.parent != Path('.'):
-        result = candidate.resolve()
-    else:
-        resolved = shutil.which(name)
-        if resolved is None:
-            raise FileNotFoundError(f"NJOY executable '{name}' not found on PATH.")
-        result = Path(resolved).resolve()
-    if not result.is_file() or not os.access(result, os.X_OK):
-        raise FileNotFoundError(f"NJOY executable does not exist or is not executable: {result}")
-    return result
+from processing.backends.njoy_executable import resolve_njoy_executable
 
 
 def _existing_input(path: Path, label: str) -> Path:
@@ -63,8 +38,10 @@ def _existing_input(path: Path, label: str) -> Path:
     FileNotFoundError
         If the path is missing, empty, or is not a file.
     """
-    if not path.is_file() or path.stat().st_size == 0:
-        raise FileNotFoundError(f"Missing or empty {label}: {path}")
+    error_message = f"Missing or empty {label}: {path}"
+    require_existing_file(path, message=error_message)
+    if path.stat().st_size == 0:
+        raise FileNotFoundError(error_message)
     return path
 
 
@@ -170,6 +147,23 @@ def _validate_sample_ensemble(samples: Any, ensemble: dict) -> None:
         )
 
 
+def _execution_limits(config: AceApplicationConfig) -> dict[str, int]:
+    """Collect configured application limits for a Processing orchestrator.
+
+    Parameters
+    ----------
+    config : AceApplicationConfig
+        Validated workflow configuration.
+
+    Returns
+    -------
+    dict of str to int
+        Worker count and optional dispatch window.
+    """
+    execution = config.section("execution")
+    return {key: execution[key] for key in ("n_jobs", "max_in_flight") if key in execution}
+
+
 def _ncrystal_tapes(
     config: AceApplicationConfig, ensemble: Any, template: Path, endf_dir: Path
 ) -> dict[str, str]:
@@ -195,8 +189,7 @@ def _ncrystal_tapes(
 
     material = config.section('material')
     temperature = material['temperature_k']
-    n_jobs = config.section('execution')['n_jobs']
-    orchestrator = NcrystalBatchOrchestrator(n_jobs=n_jobs)
+    orchestrator = NcrystalBatchOrchestrator(**_execution_limits(config))
     return orchestrator.generate_ensemble_sab_tapes(
         ensemble=ensemble, output_dir=str(endf_dir),
         base_ncmat_file=str(template), temperature=temperature,
@@ -257,11 +250,15 @@ def _process_njoy(config: AceApplicationConfig, endf_dir: Path, njoy: Path):
     template, pdos = load_file_object(filepath=source)
     material = config.section('material')
     samples = _sample_leapr_material(config, source, material, template, pdos)
-    execution = config.section('execution')
     # Preserve the original call signature for legacy solid configurations.
     state_options = {'material_state': material['state']} if 'state' in material else {}
+    if material.get('fixed_solid_reference'):
+        state_options.update(
+            fixed_solid_reference=True,
+            reference_temperature_k=material.get('reference_temperature_k'),
+        )
     orchestrator = NjoyBatchOrchestrator(
-        njoy_exec=str(njoy), n_jobs=execution['n_jobs'],
+        njoy_exec=str(njoy), **_execution_limits(config),
     )
     tapes = orchestrator.generate_ensemble_sab_tapes(
         ensemble=samples, output_dir=str(endf_dir),
@@ -310,6 +307,14 @@ def _sample_leapr_material(
             template, state='liquid', temperature=material['temperature_k'],
         )
         pdos = physical_model.dynamics.continuous.pdos
+    elif material.get('fixed_solid_reference'):
+        from input_output.leapr.workflows import prepare_full_vibrational_template
+
+        reference = prepare_full_vibrational_template(
+            template, material_state='solid',
+            reference_temperature_k=material.get('reference_temperature_k'),
+        )
+        pdos = reference.pdos
     diffusion_options = config.sections.get('diffusion_sampling', {})
     if diffusion_options.get('enabled', False):
         return _prepare_diffusion_ensemble(config, physical_model, pdos)
@@ -382,7 +387,7 @@ def validate_ace_inputs(config: AceApplicationConfig) -> None:
         Parsed, validated ACE application settings.
     """
     _existing_input(config.path('material', 'base_endf_file'), 'neutron ENDF')
-    _executable(config.section('execution')['njoy_executable'])
+    resolve_njoy_executable(config.section('execution')['njoy_executable'])
     if config.backend == 'njoy':
         _existing_input(config.path('material', 'leapr_file'), 'LEAPR material')
     elif 'ncmat_file' in config.section('material'):
@@ -582,7 +587,7 @@ def run_ace_workflow(config: AceApplicationConfig) -> dict[str, str]:
     material = config.section('material')
     validate_ace_inputs(config)
     base_endf = config.path('material', 'base_endf_file')
-    njoy = _executable(config.section('execution')['njoy_executable'])
+    njoy = resolve_njoy_executable(config.section('execution')['njoy_executable'])
     output = config.path('output', 'directory')
     # Invalidate prior provenance before any artifacts can be overwritten.
     (output / 'run_manifest.json').unlink(missing_ok=True)
@@ -644,7 +649,7 @@ def _convert_ace_batch(
         **_ace_reaction_overrides(material, opts),
     )
     pipeline = UniversalAcePipeline(
-        njoy_exec=str(njoy), n_jobs=config.section('execution')['n_jobs'],
+        njoy_exec=str(njoy), **_execution_limits(config),
     )
     return pipeline.run(
         sab_tapes=tapes, output_dir=str(output / 'ace'),

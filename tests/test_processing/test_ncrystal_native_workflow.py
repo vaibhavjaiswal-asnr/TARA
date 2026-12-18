@@ -77,6 +77,136 @@ def test_native_methods_are_on_existing_processor(tmp_path):
     assert NcrystalProcessor.generate_sab_tape  # Solid export preserved.
 
 
+class BatchScatter:
+    """Native API stand-in recording calls without running scattering physics."""
+
+    def __init__(self):
+        self.xs_calls = []
+        self.event_calls = []
+
+    def crossSectionIsotropic(self, e):
+        self.xs_calls.append(e)
+        return 10. / (1 + e)
+
+    def sampleScatterIsotropic(self, e, repeat=None):
+        self.event_calls.append((e, repeat))
+        if repeat is None:
+            return e * .75, .2
+        return np.full(repeat, e * .75), np.full(repeat, .2)
+
+
+@pytest.fixture
+def batch_scatter(monkeypatch):
+    from processing.backends import ncrystal_processor as mod
+    monkeypatch.setattr(mod.NC, "__version__", "4.4.6", raising=False)
+    monkeypatch.setattr(mod.NC, "Scatter", BatchScatter, raising=False)
+    return BatchScatter()
+
+
+@pytest.mark.parametrize("grid", [np.array([.2]), np.array([.2, .1, .2]),
+                                  np.geomspace(1e-5, .2, 20)[::-2]])
+def test_native_cross_sections_batch_preserves_order(batch_scatter, grid):
+    state = types.SimpleNamespace(scatter=batch_scatter)
+    values = NcrystalProcessor.native_cross_sections(state, grid)
+    np.testing.assert_array_equal(values, 10. / (1 + grid))
+    assert len(batch_scatter.xs_calls) == 1
+    sent = batch_scatter.xs_calls[0]
+    assert sent.dtype == np.float64 and sent.flags.c_contiguous and sent.flags.aligned
+    np.testing.assert_array_equal(sent, grid)
+
+
+@pytest.mark.parametrize("count", [1, 10])
+def test_native_final_states_one_batch(batch_scatter, count):
+    state = types.SimpleNamespace(scatter=batch_scatter)
+    eout, mu = NcrystalProcessor.native_final_states(state, .025, count)
+    np.testing.assert_array_equal(eout, np.full(count, .025 * .75))
+    np.testing.assert_array_equal(mu, np.full(count, .2))
+    assert batch_scatter.event_calls == [(.025, count)]
+
+
+@pytest.mark.parametrize("grid", [[], [0.], [-1.], [np.nan], [np.inf], [[.1]]])
+def test_native_cross_sections_reject_invalid_grid(batch_scatter, grid):
+    with pytest.raises(ValueError, match="positive and finite"):
+        NcrystalProcessor.native_cross_sections(types.SimpleNamespace(scatter=batch_scatter), grid)
+    assert not batch_scatter.xs_calls
+
+
+@pytest.mark.parametrize("energy,count", [(0., 1), (np.nan, 1), (.025, 0), (.025, True)])
+def test_native_final_states_reject_invalid_request(batch_scatter, energy, count):
+    with pytest.raises(ValueError):
+        NcrystalProcessor.native_final_states(types.SimpleNamespace(scatter=batch_scatter), energy, count)
+    assert not batch_scatter.event_calls
+
+
+@pytest.mark.parametrize("values", [np.array([1.]), np.array([[1., 2.]]),
+                                    np.array([1., np.nan]), np.array([1., -1.])])
+def test_native_cross_sections_reject_bad_batch_response(batch_scatter, monkeypatch, values):
+    monkeypatch.setattr(batch_scatter, "crossSectionIsotropic", lambda e: values)
+    with pytest.raises(RuntimeError, match="invalid cross sections"):
+        NcrystalProcessor.native_cross_sections(types.SimpleNamespace(scatter=batch_scatter), [.1, .2])
+
+
+@pytest.mark.parametrize("result", [(np.ones(1), np.ones(2)),
+                                    (np.array([1., -1.]), np.zeros(2)),
+                                    (np.ones(2), np.array([0., np.nan])),
+                                    (np.ones(2), np.array([0., 1.01]))])
+def test_native_final_states_reject_bad_batch_response(batch_scatter, monkeypatch, result):
+    monkeypatch.setattr(batch_scatter, "sampleScatterIsotropic", lambda e, repeat: result)
+    with pytest.raises(RuntimeError, match="nonphysical final states"):
+        NcrystalProcessor.native_final_states(types.SimpleNamespace(scatter=batch_scatter), .025, 2)
+
+
+def test_native_final_states_retains_cosine_clipping(batch_scatter, monkeypatch):
+    monkeypatch.setattr(batch_scatter, "sampleScatterIsotropic",
+                        lambda e, repeat: (np.ones(2), np.array([-1.00000001, 1.00000001])))
+    _, mu = NcrystalProcessor.native_final_states(types.SimpleNamespace(scatter=batch_scatter), .025, 2)
+    np.testing.assert_array_equal(mu, [-1., 1.])
+
+
+@pytest.mark.parametrize("method", ["crossSectionIsotropic", "sampleScatterIsotropic"])
+def test_native_batch_error_is_not_retried(batch_scatter, monkeypatch, method):
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise TypeError("native calculation failed")
+
+    monkeypatch.setattr(batch_scatter, method, fail)
+    state = types.SimpleNamespace(scatter=batch_scatter)
+    with pytest.raises(TypeError, match="native calculation failed"):
+        if method == "crossSectionIsotropic":
+            NcrystalProcessor.native_cross_sections(state, [.1, .2])
+        else:
+            NcrystalProcessor.native_final_states(state, .025, 3)
+    assert len(calls) == 1
+
+
+def test_unverified_native_version_keeps_scalar_path(batch_scatter, monkeypatch):
+    from processing.backends import ncrystal_processor as mod
+    monkeypatch.setattr(mod.NC, "__version__", "4.4.7")
+    state = types.SimpleNamespace(scatter=batch_scatter)
+    NcrystalProcessor.native_cross_sections(state, [.1, .2])
+    NcrystalProcessor.native_final_states(state, .025, 3)
+    assert batch_scatter.xs_calls == [.1, .2]
+    assert batch_scatter.event_calls == [(.025, None)] * 3
+
+
+def test_scalar_adapter_legacy_event_object_and_xs_alias():
+    class LegacyScatter:
+        def crossSectionNonOriented(self, e):
+            return 10. / (1 + e)
+
+        def sampleScatterIsotropic(self, e):
+            return types.SimpleNamespace(ekin=e * .75, mu=.2)
+
+    state = types.SimpleNamespace(scatter=LegacyScatter())
+    np.testing.assert_array_equal(NcrystalProcessor.native_cross_sections(state, [.1, .2]),
+                                  [10/1.1, 10/1.2])
+    eo, mu = NcrystalProcessor.native_final_states(state, .025, 3)
+    np.testing.assert_array_equal(eo, np.full(3, .025 * .75))
+    np.testing.assert_array_equal(mu, np.full(3, .2))
+
+
 def test_unsupported_solid_file_not_misrepresented_as_liquid(tmp_path):
     src = tmp_path / 'solid.ncmat'
     src.write_text(BASE)

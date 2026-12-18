@@ -290,6 +290,7 @@ def test_multi_ein_outer_join_can_be_aggregated_without_fabricating_samples():
     def forbidden(*args, **kwargs):
         raise AssertionError('Aggregation must not execute jobs')
     placeholder.run_parallel = forbidden
+    placeholder.resolve_n_jobs = forbidden
     module_path = Path(__file__).parents[2] / 'analyzer' / 'ensemble_analyzer.py'
     spec = importlib.util.spec_from_file_location('aggregation_under_test', module_path)
     module = importlib.util.module_from_spec(spec)

@@ -23,7 +23,7 @@ actual cells before drawing conclusions about their behavior.
 | Source directory | Intended workflow area |
 |---|---|
 | `notebooks/00_getting_started/` | Introductory examples for solid and liquid workflows using NJOY or NCrystal |
-| `notebooks/01_spectrum_sampling/` | Vibrational-spectrum sampling, domains, correlations, and sampling options |
+| `notebooks/01_spectrum_sampling/` | Vibrational-spectrum sampling, domains, correlations, and deterministic replay |
 | `notebooks/02_analysis/` | Cross sections, kernels, dynamic structure factors, scattering ratios, and thermodynamic analyses |
 | `notebooks/03_ace_generation/` | ACE generation workflows and their production handoff |
 
@@ -39,6 +39,8 @@ sampling and deterministic preview, establish the concepts used in the
 advanced navigation and specialized examples. Each settings block labels the
 inputs required by that example, the optional controls, and the settings fixed
 by the exercise. Example values match the editable cells.
+The [reconstruction notebook](notebooks/01_spectrum_sampling/07_spectrum_reconstruction.ipynb)
+saves a graphite topology block and replays its spectra in a separate Python process.
 
 The analysis notebooks for cross sections, dynamic structure factors,
 scattering kernels, and scattering ratios follow a common seven-step workflow

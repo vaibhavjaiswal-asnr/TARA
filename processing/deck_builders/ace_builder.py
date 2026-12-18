@@ -96,19 +96,6 @@ def build_ace_deck(
     del base_endf_path, tsl_endf_path
     effective_mte = _resolve_elastic_mt(mti, elas_mat, mte)
 
-    reconstruction = build_reconr_module(
-        -25,
-        -21,
-        label=f"Dynamically generated {base_za} at {temp}K",
-        material_card=format_njoy_card(base_mat, 0, 0, terminated=False).strip(),
-    )
-    broadening = build_broadr_module(
-        -25,
-        -21,
-        -22,
-        material_card=format_njoy_card(base_mat, 1, 0, 0, 0, terminated=False).strip(),
-        temperature_card=f"{temp}",
-    )
     thermal_scattering = build_thermr_module(
         -75,
         -22,
@@ -138,13 +125,30 @@ def build_ace_deck(
     # Thermal scattering acts on the broadened PENDF before ACER writes tapes 40 and 41.
     return "".join((
         build_moder_module(70, -75),
-        build_moder_module(20, -25),
-        reconstruction,
-        broadening,
+        build_ace_neutron_prefix(base_za, base_mat, temp),
         thermal_scattering,
         ace_conversion,
         build_stop_card(),
     ))
+
+
+
+def build_ace_neutron_prefix(base_za: int, base_mat: int, temp: float) -> str:
+    """Compose neutron preprocessing through binary ENDF tape25 and PENDF tape22."""
+    reconstruction = build_reconr_module(
+        -25,
+        -21,
+        label=f"Dynamically generated {base_za} at {temp}K",
+        material_card=format_njoy_card(base_mat, 0, 0, terminated=False).strip(),
+    )
+    broadening = build_broadr_module(
+        -25,
+        -21,
+        -22,
+        material_card=format_njoy_card(base_mat, 1, 0, 0, 0, terminated=False).strip(),
+        temperature_card=f"{temp}",
+    )
+    return build_moder_module(20, -25) + reconstruction + broadening
 
 
 def _resolve_elastic_mt(mti: int, elas_mat: int, mte: int | None) -> int:

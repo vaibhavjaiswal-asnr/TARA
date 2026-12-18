@@ -1,13 +1,12 @@
+import os
 from pathlib import Path
+import shutil
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from processing.backends.njoy_processor import NjoyProcessor
-
-
-EXPECTED_NJOY_PATH = "/usr/local/bin/njoy"
-HAS_NJOY = Path(EXPECTED_NJOY_PATH).is_file()
 
 
 def _processor(tmp_path):
@@ -20,6 +19,7 @@ def _processor(tmp_path):
     """
     dummy_exec = tmp_path / "dummy_njoy"
     dummy_exec.touch()
+    dummy_exec.chmod(0o700)
     return NjoyProcessor(njoy_exec=str(dummy_exec), temp_dir=str(tmp_path))
 
 
@@ -61,6 +61,45 @@ def test_njoy_processor_initialization_rejects_missing_executable():
     # Confirm that invalid inputs trigger the documented failure path.
     with pytest.raises(FileNotFoundError, match="NJOY executable not found"):
         NjoyProcessor(njoy_exec="/fake/path/to/njoy")
+
+
+def test_njoy_processor_rejects_non_executable_file(tmp_path):
+    """Reject an existing file without execute permission at initialization.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary directory for the non-executable file.
+    """
+    candidate = tmp_path / "njoy"
+    candidate.touch()
+    candidate.chmod(0o600)
+    with pytest.raises(FileNotFoundError, match="not executable"):
+        NjoyProcessor(njoy_exec=str(candidate))
+
+
+@pytest.mark.parametrize("selection", ["explicit", "environment", "default"])
+def test_njoy_processor_resolves_path_command(selection, monkeypatch, tmp_path):
+    """Resolve a PATH executable for each supported selection source.
+
+    Parameters
+    ----------
+    selection : str
+        Source of the executable name.
+    monkeypatch : pytest.MonkeyPatch
+        Environment override fixture.
+    tmp_path : pathlib.Path
+        Temporary directory to use as PATH.
+    """
+    executable = tmp_path / "njoy"
+    executable.symlink_to(sys.executable)
+    monkeypatch.chdir(tmp_path.parent)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("TARA_NJOY_EXEC", raising=False)
+    if selection == "environment":
+        monkeypatch.setenv("TARA_NJOY_EXEC", "njoy")
+    processor = NjoyProcessor(njoy_exec="njoy" if selection == "explicit" else None)
+    assert processor.njoy_exec == str(executable.resolve())
 
 
 @patch("processing.backends.njoy_processor.subprocess.Popen")
@@ -139,26 +178,24 @@ def test_njoy_processor_failure_handling(mock_popen, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not HAS_NJOY, reason="Real NJOY executable not found (run inside Docker).")
 def test_njoy_processor_real_integration(tmp_path):
+    """Run a complete LEAPR fixture and verify persistent ENDF output.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary workspace for NJOY and its exported tape.
     """
-    Integration test verifying genuine persistent LEAPR execution through NjoyProcessor.
-    """
-    processor = NjoyProcessor(njoy_exec=EXPECTED_NJOY_PATH, temp_dir=str(tmp_path))
-    minimal_deck = """leapr
--24
-1 1 0
-1.0 0.0253 1 296.0
-1 1
-0.1
-0.1
-0.1
-0.1
-stop
-"""
+    executable = os.environ.get("TARA_NJOY_EXEC") or shutil.which("njoy")
+    if executable is None:
+        pytest.skip("Set TARA_NJOY_EXEC or install NJOY on PATH.")
+
+    processor = NjoyProcessor(njoy_exec=executable, temp_dir=str(tmp_path))
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "input_2.leapr"
+    deck = fixture.read_text(encoding="ascii")
     out_file = tmp_path / "real_sab.endf"
 
-    processor.execute_leapr(leapr_deck=minimal_deck, output_endf_path=str(out_file))
+    processor.execute_leapr(leapr_deck=deck, output_endf_path=str(out_file))
 
     assert out_file.exists()
     assert out_file.stat().st_size > 0

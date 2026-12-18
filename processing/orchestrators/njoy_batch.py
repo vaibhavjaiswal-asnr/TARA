@@ -2,14 +2,17 @@
 Batch orchestrator for high-throughput NJOY processing.
 Manages the two-phase pipeline: Spectra -> ENDF (MF7), and ENDF -> ACE.
 """
+from contextlib import nullcontext
+from functools import lru_cache
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Dict, Any
 from parallel_execution import run_parallel
 
+from common.validation import require_existing_file
 from processing.backends.njoy_processor import NjoyProcessor
-from processing.validators.endf_validator import EndfValidator
+from processing.validators.endf_validator import EndfValidator, ValidatedTslPath
 from processing.deck_builders.leapr_builder import (
     build_leapr_deck,
     build_leapr_deck_from_module,
@@ -22,9 +25,47 @@ from core.data.material_ensemble import MaterialEnsemble
 from core.data.material_scattering import MaterialScatteringModel
 from input_output.leapr.core import LeaprFile
 from input_output.leapr.workflows import serialize_leapr_spectrum, serialize_leapr_material
-from input_output.leapr.temperature import resolve_leapr_temperature
+from input_output.leapr.temperature import resolve_leapr_temperature, resolve_solid_leapr_export
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _parse_template(path: Path, revision: tuple[int, ...]) -> LeaprFile:
+    """Reuse the read-only LEAPR template for the current worker.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Resolved source LEAPR file.
+    revision : tuple of int
+        File identity and timestamps used to invalidate a stale cache entry.
+
+    Returns
+    -------
+    LeaprFile
+        Parsed template. The serializers prepare sample-specific writer copies.
+    """
+    return LeaprFile.from_file(str(path))
+
+
+def _load_template(filename: str | Path) -> LeaprFile:
+    """Load a LEAPR template and detect replacement or in-place edits.
+
+    Parameters
+    ----------
+    filename : str or pathlib.Path
+        Source LEAPR file.
+
+    Returns
+    -------
+    LeaprFile
+        Current parsed template for the resolved source path.
+    """
+    path = Path(filename).resolve()
+    stat = path.stat()
+    revision = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _parse_template(path, revision)
 
 
 class NjoyBatchOrchestrator:
@@ -32,7 +73,7 @@ class NjoyBatchOrchestrator:
     Manages the parallel conversion of a TARA ensemble into ENDF and ACE libraries.
     """
 
-    def __init__(self, njoy_exec: str, n_jobs: int = -1):
+    def __init__(self, njoy_exec: str, n_jobs: int = -1, *, max_in_flight: int | None = None):
         """Initialize the NJOY batch runner and its ENDF validator.
 
         Parameters
@@ -41,9 +82,12 @@ class NjoyBatchOrchestrator:
             Path or name of the NJOY executable.
         n_jobs : int, default=-1
             Requested worker count.
+        max_in_flight : int or None, optional
+            Maximum submitted jobs in each scheduling window.
         """
         self.njoy_exec = njoy_exec
         self.n_jobs = n_jobs
+        self._dispatch_limits = {} if max_in_flight is None else {"max_in_flight": max_in_flight}
         self.validator = EndfValidator()
 
 
@@ -57,13 +101,15 @@ class NjoyBatchOrchestrator:
         temperature: float | None = None,
         material_state: str = "solid",
         export_full_spectra: bool = False,
+        *,
+        fixed_solid_reference: bool = False,
+        reference_temperature_k: float | None = None,
     ) -> Dict[str, str]:
         """Generate validated LEAPR ENDF tapes for a TARA ensemble.
 
         ``sample_000`` is the separate unperturbed ``ensemble.reference``;
         stochastic ``ensemble[i]`` is written as ``sample_{i+1:03d}``.
-        The entire LEAPR temperature list establishes the allowable range, but
-        each sample is serialized with exactly one requested temperature.
+        Each sample is serialized with one calculation temperature.
 
         Each job loads its own template and runs NJOY in the processor's
         isolated sandbox, permitting parallel execution via ``self.n_jobs``.
@@ -79,14 +125,18 @@ class NjoyBatchOrchestrator:
         base_leapr_file : str
             Original multi-temperature LEAPR template.
         temperature : float or None, optional
-            Requested single output temperature in kelvin. If omitted, use
-            the original first positive-temperature block. Solids retain
-            the legacy five-kelvin margin; liquids require an explicitly
-            tabulated temperature and use all of its physical parameters.
+            Requested single output temperature in kelvin. By default use the
+            selected source temperature. Legacy solids use the five-kelvin
+            margin and liquids require a tabulated temperature.
         material_state : str, optional
-            Optional liquid preflight, preserving the original solid default.
+            Solid or liquid source model. Defaults to solid.
         export_full_spectra : bool, optional
             Export continuous ND=0 spectra instead of native sampled modes.
+        fixed_solid_reference : bool, optional
+            Allow a finite positive calculation temperature independently of
+            the source cards. Use the same fixed reference to sample the ensemble.
+        reference_temperature_k : float or None, optional
+            Tabulated source or reuse card label for fixed-solid processing.
 
         Returns
         -------
@@ -101,13 +151,16 @@ class NjoyBatchOrchestrator:
         Raises
         ------
         ValueError
-            If a liquid temperature is not tabulated, or a solid request
-            exceeds the permitted range.
+            If the selection options or requested temperature are invalid.
         RuntimeError
             If any NJOY sample fails to generate a valid ENDF tape.
         """
         if ensemble.reference is None:
             raise ValueError("The ensemble has no reference spectrum (sample_000).")
+        if fixed_solid_reference and material_state != "solid":
+            raise ValueError("fixed_solid_reference requires solid material.")
+        if reference_temperature_k is not None and not fixed_solid_reference:
+            raise ValueError("reference_temperature_k requires fixed_solid_reference=True.")
         if isinstance(ensemble, MaterialEnsemble):
             if material_state != 'liquid':
                 raise ValueError("MaterialEnsemble processing requires liquid state.")
@@ -115,11 +168,15 @@ class NjoyBatchOrchestrator:
                 raise ValueError("Material ensemble reference temperature differs from requested temperature.")
 
         template_path = Path(base_leapr_file).resolve()
-        if not template_path.is_file():
-            raise FileNotFoundError(f"LEAPR template not found: {template_path}")
+        require_existing_file(template_path, message=f"LEAPR template not found: {template_path}")
 
-        template = LeaprFile.from_file(str(template_path))
-        output_temperature = self._resolve_batch_temperature(template, temperature, material_state, ensemble)
+        template = _load_template(template_path)
+        if fixed_solid_reference:
+            _, output_temperature = resolve_solid_leapr_export(
+                template, temperature, reference_temperature_k=reference_temperature_k,
+            )
+        else:
+            output_temperature = self._resolve_batch_temperature(template, temperature, material_state, ensemble)
 
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -129,8 +186,10 @@ class NjoyBatchOrchestrator:
             self._leapr_generation_calls(
                 ensemble, template_path, out_dir, output_temperature,
                 material_state=material_state, export_full_spectra=export_full_spectra,
+                fixed_solid_reference=fixed_solid_reference,
+                reference_temperature_k=reference_temperature_k,
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
         self._raise_invalid_leapr_batch(results, len(ensemble) + 1)
 
@@ -197,6 +256,9 @@ class NjoyBatchOrchestrator:
         temperature: float,
         material_state: str = 'solid',
         export_full_spectra: bool = False,
+        *,
+        fixed_solid_reference: bool = False,
+        reference_temperature_k: float | None = None,
     ):
         """Stream the reference and stochastic LEAPR jobs in stable order.
 
@@ -214,21 +276,31 @@ class NjoyBatchOrchestrator:
             Source model used when selecting the LEAPR temperature block.
         export_full_spectra : bool, default=False
             Write a full continuum spectrum with ND=0.
+        fixed_solid_reference : bool, optional
+            Use fixed-reference solid serialization.
+        reference_temperature_k : float or None, optional
+            Tabulated source card label in kelvin.
 
         Yields
         ------
         tuple
             Per-sample worker positional and keyword arguments.
         """
+        options = {
+            "material_state": material_state,
+            "export_full_spectra": export_full_spectra,
+            "fixed_solid_reference": fixed_solid_reference,
+            "reference_temperature_k": reference_temperature_k,
+        }
         yield self._leapr_call(
             "sample_000", ensemble.reference, template_path, output_dir, temperature,
-            material_state=material_state, export_full_spectra=export_full_spectra,
+            **options,
         )
         for index in range(len(ensemble)):
             sample_id = f"sample_{index + 1:03d}"
             yield self._leapr_call(
                 sample_id, ensemble[index], template_path, output_dir, temperature,
-                material_state=material_state, export_full_spectra=export_full_spectra,
+                **options,
             )
 
     def _leapr_call(
@@ -236,6 +308,9 @@ class NjoyBatchOrchestrator:
         template_path: Path, output_dir: Path, temperature: float,
         material_state: str = 'solid',
         export_full_spectra: bool = False,
+        *,
+        fixed_solid_reference: bool = False,
+        reference_temperature_k: float | None = None,
     ):
         """Construct one independent LEAPR worker invocation.
 
@@ -255,6 +330,10 @@ class NjoyBatchOrchestrator:
             Source model used when selecting the LEAPR temperature block.
         export_full_spectra : bool, default=False
             Write a full continuum spectrum with ND=0.
+        fixed_solid_reference : bool, optional
+            Use fixed-reference solid serialization.
+        reference_temperature_k : float or None, optional
+            Tabulated source card label in kelvin.
 
         Returns
         -------
@@ -273,6 +352,9 @@ class NjoyBatchOrchestrator:
             parameters['material_state'] = 'liquid'
         if export_full_spectra:
             parameters['export_full_spectra'] = True
+        if fixed_solid_reference:
+            parameters['fixed_solid_reference'] = True
+            parameters['reference_temperature_k'] = reference_temperature_k
         return ((), parameters)
 
     @staticmethod
@@ -313,6 +395,9 @@ class NjoyBatchOrchestrator:
         temperature: float | None = None,
         material_state: str = 'solid',
         export_full_spectra: bool = False,
+        *,
+        fixed_solid_reference: bool = False,
+        reference_temperature_k: float | None = None,
     ):
         """Prepare one single-temperature tape in an isolated worker.
 
@@ -334,6 +419,10 @@ class NjoyBatchOrchestrator:
             Solid or liquid material processing state.
         export_full_spectra : bool, optional
             Export continuous ND=0 spectra instead of native sampled modes.
+        fixed_solid_reference : bool, optional
+            Use fixed-reference solid serialization.
+        reference_temperature_k : float or None, optional
+            Tabulated source card label in kelvin.
 
         Returns
         -------
@@ -345,18 +434,25 @@ class NjoyBatchOrchestrator:
             # Never accept a valid-looking output left by an earlier run.
             target.unlink(missing_ok=True)
 
-            template = LeaprFile.from_file(base_leapr_file)
+            template = _load_template(base_leapr_file)
             if isinstance(spectrum, MaterialScatteringModel):
                 module_text = serialize_leapr_material(
                     leapr_file=template, model=spectrum, temperature=temperature,
                     export_full_spectra=export_full_spectra,
                 )
             else:
+                fixed_options = {}
+                if fixed_solid_reference:
+                    fixed_options = {
+                        "material_state": "solid",
+                        "reference_temperature_k": reference_temperature_k,
+                    }
                 module_text = serialize_leapr_spectrum(
                     leapr_file=template, spectrum=spectrum, temperature=temperature,
                     warn_on_temperature_reuse=False,
                     preserve_temperature_parameters=(material_state == 'liquid'),
                     export_full_spectra=export_full_spectra,
+                    **fixed_options,
                 )
             deck = build_leapr_deck_from_module(leapr_module_text=module_text)
             processor = NjoyProcessor(njoy_exec=njoy_exec)
@@ -367,9 +463,14 @@ class NjoyBatchOrchestrator:
 
             if not target.is_file():
                 raise RuntimeError("NJOY did not produce an ENDF tape.")
-            if not EndfValidator().validate_sab_tape(file_path=str(target)):
+            validator = EndfValidator()
+            validator.retain_metadata = True
+            if not validator.validate_sab_tape(file_path=str(target)):
                 raise ValueError("Generated ENDF failed MF7/MT4 validation.")
-            return sample_id, str(target), None
+            if fixed_solid_reference:
+                validator.validate_tsl_temperature(str(target), temperature, sample_id=sample_id)
+            verified = getattr(validator, "validated_path", None)
+            return sample_id, verified if isinstance(verified, ValidatedTslPath) else str(target), None
         except Exception as exc:
             target.unlink(missing_ok=True)
             logger.error("Sample %s NJOY LEAPR failed: %s", sample_id, exc)
@@ -408,7 +509,7 @@ class NjoyBatchOrchestrator:
                 ((sample_id, spectra, config, str(out_dir_path / f"{sample_id}_sab.endf")), {})
                 for sample_id, spectra in spectra_ensemble.items()
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
 
         successful_tapes = {sid: path for sid, path in results if path is not None}
@@ -467,6 +568,7 @@ class NjoyBatchOrchestrator:
         save_xsdir: bool = True,
         *,
         save_njoy_input: bool = False,
+        reuse_neutron_preprocessing: bool = False,
     ) -> Dict[str, str]:
         """Convert ENDF MF7 tapes to ACE libraries and optional XSDIR entries.
 
@@ -484,6 +586,9 @@ class NjoyBatchOrchestrator:
             Write or replace ``output_dir/njoy_ace.inp`` before running NJOY.
             Reuse the same deck for all jobs, staging a different ``tape70``
             for each sample.
+        reuse_neutron_preprocessing : bool, optional
+            Share native neutron preprocessing across a multi-sample batch.
+            If the shared prefix fails, the batch raises before dispatch.
 
         Returns
         -------
@@ -516,15 +621,25 @@ class NjoyBatchOrchestrator:
             self._save_ace_input(deck, out_dir_path)
             worker_options["deck"] = deck
 
-        results = run_parallel(
-            self._run_single_ace,
-            (
-                ((sample_id, sab_path, config, str(out_dir_path / f"{sample_id}.ace")),
-                 worker_options.copy())
-                for sample_id, sab_path in sab_endf_files.items()
-            ),
-            n_jobs=self.n_jobs,
-        )
+        batch = nullcontext()
+        if reuse_neutron_preprocessing and len(sab_endf_files) > 1:
+            processor = NjoyProcessor(njoy_exec=self.njoy_exec)
+            batch = processor.prepare_ace_preprocessing(
+                config["base_endf_path"], config["base_za"], config["base_mat"],
+                config["temperature"],
+            )
+        with batch as prepared:
+            if prepared is not None:
+                worker_options["_preprocessing"] = prepared
+            results = run_parallel(
+                self._run_single_ace,
+                (
+                    ((sample_id, sab_path, config, str(out_dir_path / f"{sample_id}.ace")),
+                     worker_options.copy())
+                    for sample_id, sab_path in sab_endf_files.items()
+                ),
+                n_jobs=self.n_jobs, **self._dispatch_limits,
+            )
 
         successful_aces = {sid: path for sid, path in results if path is not None}
         logger.info(f"Phase 2 Complete: {len(successful_aces)} ACE libraries generated.")
@@ -587,7 +702,7 @@ class NjoyBatchOrchestrator:
 
     def _run_single_ace(
         self, sample_id: str, sab_path: str, config: dict, out_path: str,
-        *, save_xsdir: bool = True, deck: str | None = None,
+        *, save_xsdir: bool = True, deck: str | None = None, _preprocessing=None,
     ):
         """Execute one ACER job in its own NJOY sandbox.
 
@@ -622,6 +737,7 @@ class NjoyBatchOrchestrator:
                 base_endf_path=config['base_endf_path'],
                 tsl_endf_path=sab_path,
                 save_xsdir=save_xsdir,
+                **({"_preprocessing": _preprocessing} if _preprocessing is not None else {}),
             )
             return sample_id, out_path
         except Exception as e:

@@ -20,6 +20,35 @@ def _tabulated(values, beta=(0.0, 1.0, 2.0)):
     )
 
 
+@pytest.mark.parametrize("beta", [(0.0, 1.0, 2.0), (-1.0, 0.0, 1.0)])
+@pytest.mark.parametrize("calc_dsf", [False, True])
+def test_shared_kinematics_canonicalizes_table_once(monkeypatch, beta, calc_dsf):
+    """Share one validated signed table between interpolation and parser output."""
+    from analyzer.parsers import base_tsl_parser
+    from analyzer.physics import kinematics
+
+    table = _tabulated([[1.0, 2.0, 3.0], [1.1, 2.1, 3.1]], beta)
+    expected = canonicalize_sab(table)
+    original = table.copy()
+    calls = []
+
+    def observe(sab):
+        calls.append(sab)
+        return canonicalize_sab(sab)
+
+    monkeypatch.setattr(kinematics, "canonicalize_sab", observe)
+    monkeypatch.setattr(base_tsl_parser, "canonicalize_sab", observe)
+    diff = DifferentialData()
+    NjoyParser()._apply_universal_kinematics(
+        table, diff, IntegralData(), 300.0, 1.0, calc_dsf=calc_dsf,
+    )
+
+    assert len(calls) == 1 and calls[0] is table
+    pd.testing.assert_frame_equal(diff.sab, expected, check_exact=True)
+    diff.sab.iloc[0, 0] = 50.0
+    pd.testing.assert_frame_equal(table, original, check_exact=True)
+
+
 def _engine(table, *, lasym=0, lln=0):
     """Construct an ENDF-shaped synthetic tape with actual output flags."""
     mf7 = {

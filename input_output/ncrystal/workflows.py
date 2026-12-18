@@ -2,7 +2,6 @@
 Workflows and batch processing utilities for NCrystal files.
 """
 import numpy as np
-import matplotlib.pyplot as plt
 from typing import Optional
 
 from input_output.ncrystal.exceptions import NCrystalFormatError
@@ -25,6 +24,8 @@ def plot_spectrum(ncrystal_file: NCrystalFile, save_path: Optional[str] = None) 
     except NCrystalFormatError as e:
         print(e)
         return
+
+    import matplotlib.pyplot as plt
 
     plt.plot(pdos.index, pdos.values, color='green')
     plt.title(f"NCrystal VDOS - {ncrystal_file.state_of_substance or 'Material'}")

@@ -11,16 +11,24 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 from typing import Iterator, Mapping, Optional
 import uuid
 
 from endf_parserpy import EndfParserPy
 
+from common.validation import require_existing_file
 from core.data.input_pdos import PhononSpectra
 from core.data.material_scattering import MaterialScatteringModel
 from input_output.leapr.core import LeaprFile
 from input_output.leapr.workflows import serialize_leapr_spectrum, serialize_leapr_material
-from processing.deck_builders.leapr_builder import build_analysis_deck
+from processing.backends.njoy_executable import resolve_njoy_executable
+from processing.deck_builders.leapr_builder import (
+    build_analysis_deck, build_analysis_neutron_prefix, build_leapr_deck_from_module,
+)
+from processing.deck_builders.ace_builder import build_ace_neutron_prefix
+from processing.deck_builders.njoy_modules import build_moder_module, build_stop_card
+from processing.validators.endf_validator import make_endf_parser
 
 
 @dataclass(frozen=True)
@@ -69,6 +77,39 @@ class NjoyExecution:
         return self.tape_path(tape_name).is_file()
 
 
+def _file_revision(filename):
+    """Identify a batch input or retained tape, including same-path replacement."""
+    path = Path(filename).resolve(strict=True)
+    stat = path.stat()
+    return (str(path), stat.st_dev, stat.st_ino, stat.st_size,
+            stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class _NeutronPreprocessing:
+    """Pickle-safe Processing-owned snapshot of one invariant neutron prefix."""
+
+    prefix: str
+    source_revision: tuple
+    executable_revision: tuple
+    tapes: tuple[tuple[str, tuple], ...]
+
+    def inputs(self, source, executable, prefix, names):
+        """Check the batch identity before staging private copies in a worker."""
+        if (self.prefix != prefix
+                or self.source_revision != _file_revision(source)
+                or self.executable_revision != _file_revision(executable)
+                or tuple(name for name, _ in self.tapes) != names):
+            raise RuntimeError("NJOY neutron preprocessing does not match the batch inputs.")
+        staged = {}
+        for name, revision in self.tapes:
+            path = revision[0]
+            if revision != _file_revision(path):
+                raise RuntimeError(f"NJOY retained preprocessing tape changed: {name}")
+            staged[name] = path
+        return staged
+
+
 class NjoyProcessor:
     """
     Execute NJOY decks inside isolated Processing-owned sandboxes.
@@ -85,6 +126,8 @@ class NjoyProcessor:
         temp_dir: str = None,
         base_endf_file: str = None,
         base_leapr_file: str = None,
+        *,
+        compiled_base_endf: bool = False,
     ):
         """Initialize the NJOY backend and optional transient-analysis template.
 
@@ -98,7 +141,11 @@ class NjoyProcessor:
             Optional reference neutron ENDF tape.
         base_leapr_file : str
             Optional LEAPR material template file.
+        compiled_base_endf : bool, optional
+            Opt in to the shared strict compiled full-tape parser for the
+            reference evaluation, with its construction-time Python fallback.
         """
+        self._compiled_base_endf = compiled_base_endf
         self.njoy_exec = self._resolve_njoy_path(njoy_exec)
         self.temp_dir = Path(temp_dir) if temp_dir else Path("/tmp")
 
@@ -145,28 +192,25 @@ class NjoyProcessor:
 
         Parameters
         ----------
-        provided_path : str
-            Configured NJOY executable path or name.
+        provided_path : str or None
+            Configured NJOY executable path or name. If omitted, use
+            TARA_NJOY_EXEC or look up njoy on PATH.
 
         Returns
         -------
         str
             Validated NJOY executable path.
+
+        Raises
+        ------
+        FileNotFoundError
+            If the configured or default executable cannot be resolved.
         """
-        if provided_path:
-            resolved_path = provided_path
-        elif os.environ.get("TARA_NJOY_EXEC"):
-            resolved_path = os.environ.get("TARA_NJOY_EXEC")
-        else:
-            resolved_path = shutil.which("njoy")
-
-        if not resolved_path or not Path(resolved_path).is_file():
-            raise FileNotFoundError(
-                "NJOY executable not found. Please ensure 'njoy' is in your PATH, "
-                "set the TARA_NJOY_EXEC environment variable, or pass the path explicitly."
-            )
-
-        return str(Path(resolved_path).resolve())
+        configured = provided_path or os.environ.get("TARA_NJOY_EXEC")
+        if configured and Path(configured).is_file():
+            # Preserve bare filenames supplied as paths by existing Python callers.
+            configured = Path(configured).absolute()
+        return str(resolve_njoy_executable(configured or "njoy"))
 
     def _initialize_analysis_template(
         self,
@@ -197,17 +241,23 @@ class NjoyProcessor:
 
         self.base_endf_file = str(endf_path)
         self.base_leapr_file = str(leapr_path)
-        self.base_mat = self._read_base_mat(self.base_endf_file)
+        if self._compiled_base_endf:
+            self.base_mat = self._read_base_mat(self.base_endf_file, compiled=True)
+        else:
+            self.base_mat = self._read_base_mat(self.base_endf_file)
         self._leapr_template = LeaprFile.from_file(self.base_leapr_file)
 
     @staticmethod
-    def _read_base_mat(base_endf_file: str) -> int:
+    def _read_base_mat(base_endf_file: str, *, compiled: bool = False) -> int:
         """Read MAT from the standard ENDF MF=1/MT=451 header.
 
         Parameters
         ----------
         base_endf_file : str
             Path to the base neutron evaluation.
+        compiled : bool, optional
+            Use the shared strict full parser rather than the legacy Python
+            parser. Parsing errors are not retried with another parser.
 
         Returns
         -------
@@ -219,7 +269,8 @@ class NjoyProcessor:
         ValueError
             If the header has no valid MAT identifier.
         """
-        tape_data = EndfParserPy().parsefile(base_endf_file)
+        parser = make_endf_parser() if compiled else EndfParserPy()
+        tape_data = parser.parsefile(base_endf_file)
         try:
             return int(tape_data[1][451]["MAT"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -272,10 +323,9 @@ class NjoyProcessor:
         for tape_name, source_path in input_tapes.items():
             cls._validate_tape_name(tape_name)
             source = Path(source_path).resolve()
-            if not source.is_file():
-                raise FileNotFoundError(
-                    f"NJOY input for {tape_name} not found at: {source}"
-                )
+            require_existing_file(
+                source, message=f"NJOY input for {tape_name} not found at: {source}",
+            )
             shutil.copy(str(source), str(run_dir / tape_name))
 
     @contextmanager
@@ -350,6 +400,49 @@ class NjoyProcessor:
         return stdout_text
 
     @contextmanager
+    def _prepare_neutron_preprocessing(self, base_endf_path, prefix, names):
+        """Run one neutron-only deck and retain only the necessary native tapes.
+
+        No binary tape is decoded or rewritten. Each worker copies its inputs
+        into the ordinary isolated execution sandbox. The parent owns the cache
+        until dispatch and result extraction have completed, including failures.
+        """
+        source_revision = _file_revision(base_endf_path)
+        executable_revision = _file_revision(self.njoy_exec)
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="njoy_neutron_", dir=self.temp_dir) as directory:
+            with self.execute(prefix + build_stop_card(),
+                              input_tapes={"tape20": source_revision[0]}) as execution:
+                tapes = []
+                for name in names:
+                    tape = execution.tape_path(name)
+                    if not tape.is_file() or tape.stat().st_size == 0:
+                        raise FileNotFoundError(f"NJOY preprocessing did not produce {name}.")
+                    target = Path(directory) / name
+                    shutil.copyfile(tape, target)
+                    tapes.append((name, _file_revision(target)))
+            prepared = _NeutronPreprocessing(prefix, source_revision, executable_revision,
+                                             tuple(tapes))
+            prepared.inputs(base_endf_path, self.njoy_exec, prefix, names)
+            yield prepared
+
+    def prepare_analysis_preprocessing(self, temperature):
+        """Return a batch context retaining Analyzer neutron PENDF tape23."""
+        self._require_analysis_template()
+        return self._prepare_neutron_preprocessing(
+            self.base_endf_file,
+            build_analysis_neutron_prefix(self.base_mat, float(temperature)),
+            ("tape23",),
+        )
+
+    def prepare_ace_preprocessing(self, base_endf_path, base_za, base_mat, temperature):
+        """Return a batch context retaining ACE neutron ENDF and PENDF tapes."""
+        return self._prepare_neutron_preprocessing(
+            base_endf_path, build_ace_neutron_prefix(base_za, base_mat, temperature),
+            ("tape25", "tape22"),
+        )
+
+    @contextmanager
     def execute_analysis(
         self,
         spectrum: PhononSpectra,
@@ -359,7 +452,12 @@ class NjoyProcessor:
         thermr_tol: float = 0.05,
         thermr_nbin: int = 16,
         export_full_spectra: bool = False,
-    ) -> Iterator[NjoyExecution]:
+        material_state: str | None = None,
+        reference_temperature_k: float | None = None,
+        _prepare_only: bool = False,
+        _leapr_only: bool = False,
+        _preprocessing: _NeutronPreprocessing | None = None,
+    ) -> Iterator[NjoyExecution | None]:
         """Prepare and execute one Analyzer spectrum through NJOY transiently.
 
         Parameters
@@ -376,21 +474,42 @@ class NjoyProcessor:
             Number of THERMR angular bins.
         export_full_spectra : bool, optional
             Export continuous ND=0 spectra instead of native sampled modes.
+        material_state : {"solid", "liquid"} or None, optional
+            Fixed-reference solid, exact-tabulated liquid, or legacy selection.
+        reference_temperature_k : float or None, optional
+            Source card label in kelvin for the fixed-solid pathway.
+        _prepare_only : bool, optional
+            Internal Analyzer mode: validate serialization and deck preparation
+            without executing NJOY or producing tapes.
+        _leapr_only : bool, optional
+            Internal Analyzer mode: execute only the serialized LEAPR module.
+        _preprocessing : _NeutronPreprocessing or None, optional
+            Internal batch-owned neutron preprocessing snapshot.
 
         Yields
         ------
-        Iterator[NjoyExecution]
-            Transient NJOY execution context.
+        NjoyExecution or None
+            Transient execution state, or None in preparation-only mode.
         """
         self._require_analysis_template()
+        leapr_options = {}
+        if material_state is not None or reference_temperature_k is not None:
+            leapr_options = {
+                "material_state": material_state,
+                "reference_temperature_k": reference_temperature_k,
+            }
         leapr_module_text = serialize_leapr_spectrum(
             self._leapr_template,
             spectrum,
             temperature=temperature,
             export_full_spectra=export_full_spectra,
+            **leapr_options,
         )
         with self._execute_analysis_deck(
             leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,
+            **({"_prepare_only": True} if _prepare_only else {}),
+            **({"_leapr_only": True} if _leapr_only else {}),
+            **({"_preprocessing": _preprocessing} if _preprocessing is not None else {}),
         ) as execution:
             yield execution
 
@@ -399,7 +518,10 @@ class NjoyProcessor:
         self, material: MaterialScatteringModel, *, temperature: float,
         thermr_emax: float = 5.0, thermr_tol: float = 0.05,
         thermr_nbin: int = 16, export_full_spectra: bool = False,
-    ) -> Iterator[NjoyExecution]:
+        _prepare_only: bool = False,
+        _leapr_only: bool = False,
+        _preprocessing: _NeutronPreprocessing | None = None,
+    ) -> Iterator[NjoyExecution | None]:
         """Execute LEAPR and THERMR with a complete sampled liquid material.
 
         Parameters
@@ -416,11 +538,17 @@ class NjoyProcessor:
             THERMR angular bins.
         export_full_spectra : bool, optional
             Write the full vibrational spectrum as a continuum.
+        _prepare_only : bool, optional
+            Internal Analyzer mode: validate material and deck without NJOY.
+        _leapr_only : bool, optional
+            Internal Analyzer mode: execute only the serialized LEAPR module.
+        _preprocessing : _NeutronPreprocessing or None, optional
+            Internal batch-owned neutron preprocessing snapshot.
 
         Yields
         ------
-        NjoyExecution
-            Transient output tapes, valid within this context.
+        NjoyExecution or None
+            Transient output tapes, or None in preparation-only mode.
         """
         self._require_analysis_template()
         # Material serialization preserves the sampled Card 13 coefficients.
@@ -430,6 +558,9 @@ class NjoyProcessor:
         )
         with self._execute_analysis_deck(
             module, temperature, thermr_emax, thermr_tol, thermr_nbin,
+            **({"_prepare_only": True} if _prepare_only else {}),
+            **({"_leapr_only": True} if _leapr_only else {}),
+            **({"_preprocessing": _preprocessing} if _preprocessing is not None else {}),
         ) as execution:
             yield execution
 
@@ -454,6 +585,7 @@ class NjoyProcessor:
     @contextmanager
     def _execute_analysis_deck(
         self, leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,
+        *, _prepare_only=False, _leapr_only=False, _preprocessing=None,
     ):
         """Assemble and execute the common LEAPR and THERMR sequence.
 
@@ -491,10 +623,33 @@ class NjoyProcessor:
             thermr_natom=thermr_natom,
         )
 
-        with self.execute(
-            deck,
-            input_tapes={"tape20": self.base_endf_file},
-        ) as execution:
+        if _prepare_only and _leapr_only:
+            raise ValueError("Preparation-only and LEAPR-only modes are mutually exclusive.")
+        if _prepare_only or _leapr_only:
+            # Keep the existing Python-side source and deck checks.
+            source = Path(self.base_endf_file).resolve()
+            require_existing_file(
+                source, message=f"NJOY input for tape20 not found at: {source}",
+            )
+            if _prepare_only:
+                yield None
+                return
+            # The same serialized module writes tape24 without requiring a
+            # neutron evaluation or any THERMR intermediate tapes.
+            with self.execute(build_leapr_deck_from_module(leapr_module_text)) as execution:
+                yield execution
+            return
+
+        inputs = {"tape20": self.base_endf_file}
+        if _preprocessing is not None:
+            prefix = build_analysis_neutron_prefix(self.base_mat, float(temperature))
+            if not deck.startswith(prefix):
+                raise RuntimeError("Unexpected NJOY Analyzer preprocessing deck.")
+            inputs = _preprocessing.inputs(
+                self.base_endf_file, self.njoy_exec, prefix, ("tape23",),
+            )
+            deck = deck[len(prefix):]
+        with self.execute(deck, input_tapes=inputs) as execution:
             yield execution
 
     def execute_leapr(self, leapr_deck: str, output_endf_path: str) -> None:
@@ -521,6 +676,7 @@ class NjoyProcessor:
         base_endf_path: str,
         tsl_endf_path: str,
         save_xsdir: bool = True,
+        _preprocessing: _NeutronPreprocessing | None = None,
     ) -> None:
         """Persist ACER's ACE tape40 and optionally its XSDIR tape41.
 
@@ -537,6 +693,8 @@ class NjoyProcessor:
         save_xsdir : bool, optional
             Save ``tape41`` to ``<ace_dir>/xsdir/<sample>.xsdir``.
             Defaults to ``True``.
+        _preprocessing : _NeutronPreprocessing or None, optional
+            Internal batch-owned neutron preprocessing snapshot.
 
         Raises
         ------
@@ -551,10 +709,19 @@ class NjoyProcessor:
         # A disabled XSDIR option must not leave an old file masquerading as new.
         xsdir_target.unlink(missing_ok=True)
         try:
-            with self.execute(
-                ace_deck,
-                input_tapes={"tape20": base_endf_path, "tape70": tsl_endf_path},
-            ) as execution:
+            inputs = {"tape20": base_endf_path, "tape70": tsl_endf_path}
+            if _preprocessing is not None:
+                # The sample-specific thermal MODER remains first in the tail.
+                thermal = build_moder_module(70, -75)
+                prefix = _preprocessing.prefix
+                if not ace_deck.startswith(thermal + prefix):
+                    raise RuntimeError("Unexpected NJOY ACE preprocessing deck.")
+                inputs = _preprocessing.inputs(
+                    base_endf_path, self.njoy_exec, prefix, ("tape25", "tape22"),
+                )
+                inputs["tape70"] = tsl_endf_path
+                ace_deck = thermal + ace_deck[len(thermal + prefix):]
+            with self.execute(ace_deck, input_tapes=inputs) as execution:
                 ace_tape, index_tape = self._validate_acer_tapes(execution, save_xsdir)
                 ace_target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ace_tape, ace_target)
